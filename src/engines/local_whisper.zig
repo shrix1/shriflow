@@ -25,6 +25,7 @@ const c = @cImport({
     @cInclude("whisper.h");
 });
 
+const Io = std.Io;
 const Buf = contracts.Buf;
 const SttSink = contracts.SttSink;
 const SttOpts = contracts.SttOpts;
@@ -42,13 +43,22 @@ fn nThreads() c_int {
     return @intCast(std.math.clamp(n, 1, 8));
 }
 
+/// Monotonic milliseconds via libc (std.time/std.posix clocks were removed in
+/// 0.16 — reading the clock is an IO effect there; the dev benchmark just needs
+/// a wall-free duration).
+fn nowMs() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
 // ------------------------------------------------------------------- engine
 
 pub const WhisperEngine = struct {
     gpa: std.mem.Allocator,
     /// Serializes access to `ctx` (whisper_full is not thread-safe per ctx) and
-    /// to the warm-load bookkeeping.
-    mutex: std.Thread.Mutex = .{},
+    /// to the warm-load bookkeeping. Each caller passes its own `io`.
+    mutex: Io.Mutex = .init,
     ctx: ?*c.whisper_context = null,
     loaded_model: Buf(64) = .{},
     /// ~/Library/Application Support/Shriflow/models — owned.
@@ -56,7 +66,7 @@ pub const WhisperEngine = struct {
 
     /// Load `model_id` if not already warm. Caller holds `mutex`. Returns the
     /// live context, or an error (model_missing when the file is absent).
-    fn ensureLoaded(self: *WhisperEngine, model_id: []const u8) !*c.whisper_context {
+    fn ensureLoaded(self: *WhisperEngine, io: Io, model_id: []const u8) !*c.whisper_context {
         if (self.ctx != null and self.loaded_model.eql(model_id)) return self.ctx.?;
 
         // switching models — drop the old context first.
@@ -71,9 +81,7 @@ pub const WhisperEngine = struct {
         defer self.gpa.free(path_z);
 
         // Fail cleanly (no panic) when the model isn't downloaded yet.
-        var threaded: std.Io.Threaded = .init(self.gpa, .{});
-        defer threaded.deinit();
-        std.Io.Dir.cwd().access(threaded.io(), path, .{}) catch return error.ModelMissing;
+        Io.Dir.cwd().access(io, path, .{}) catch return error.ModelMissing;
 
         var cparams = c.whisper_context_default_params();
         cparams.use_gpu = true; // Metal
@@ -87,11 +95,11 @@ pub const WhisperEngine = struct {
 
     /// Core transcription of one PCM16 span → text (allocated with `a`). Holds
     /// `mutex` for the whole whisper_full call. Empty result is valid (silence).
-    fn transcribeSpan(self: *WhisperEngine, a: std.mem.Allocator, opts: *const SttOpts, samples: []const i16) !?[]u8 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    fn transcribeSpan(self: *WhisperEngine, io: Io, a: std.mem.Allocator, opts: *const SttOpts, samples: []const i16) !?[]u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
-        const ctx = try self.ensureLoaded(opts.model.slice());
+        const ctx = try self.ensureLoaded(io, opts.model.slice());
 
         // i16 → f32 in [-1, 1].
         const f32buf = try a.alloc(f32, samples.len);
@@ -132,15 +140,16 @@ pub const WhisperEngine = struct {
         return try out.toOwnedSlice(a);
     }
 
-    fn deinit(self: *WhisperEngine) void {
-        self.mutex.lock();
+    /// Free the warm whisper context (the engine struct itself is a process
+    /// singleton — `models_dir` lives in a static buffer, nothing to destroy).
+    /// Not called on the normal path; provided for completeness/shutdown.
+    fn unloadCtx(self: *WhisperEngine, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.ctx) |ctx| {
             c.whisper_free(ctx);
             self.ctx = null;
         }
-        self.mutex.unlock();
-        self.gpa.free(self.models_dir);
-        self.gpa.destroy(self);
     }
 };
 
@@ -169,18 +178,26 @@ fn isoZ(code: []const u8) ?[:0]const u8 {
 
 // --------------------------------------------------------- SttEngine vtable
 
-pub fn engine(gpa: std.mem.Allocator) ?contracts.SttEngine {
-    const asd = models.defaultAppSupportDir(gpa) catch return null;
-    defer gpa.free(asd);
-    const dir = models.modelsDir(gpa, asd) catch return null;
+// The engine is an app-lifetime SINGLETON (one warm whisper context for the
+// whole process), so it is a global rather than a per-call heap allocation —
+// which also means no allocation to leak when `engine()` is called for probing.
+var g_engine: WhisperEngine = undefined;
+var g_engine_ready: bool = false;
+var g_models_dir_buf: [1024]u8 = undefined;
 
-    const self = gpa.create(WhisperEngine) catch {
-        gpa.free(dir);
-        return null;
-    };
-    self.* = .{ .gpa = gpa, .models_dir = dir };
+pub fn engine(gpa: std.mem.Allocator) ?contracts.SttEngine {
+    if (!g_engine_ready) {
+        const asd = models.defaultAppSupportDir(gpa) catch return null;
+        defer gpa.free(asd);
+        const dir = models.modelsDir(gpa, asd) catch return null;
+        defer gpa.free(dir);
+        if (dir.len > g_models_dir_buf.len) return null;
+        @memcpy(g_models_dir_buf[0..dir.len], dir);
+        g_engine = .{ .gpa = gpa, .models_dir = g_models_dir_buf[0..dir.len] };
+        g_engine_ready = true;
+    }
     return .{
-        .ctx = self,
+        .ctx = &g_engine,
         .caps_fn = capsFn,
         .transcribe_fn = transcribeFn,
         .open_stream_fn = openStreamFn,
@@ -234,12 +251,15 @@ fn batchWorker(job: *BatchJob) void {
         eng.gpa.free(job.samples);
         eng.gpa.destroy(job);
     }
-    const started = std.time.milliTimestamp();
-    const text_opt = eng.transcribeSpan(eng.gpa, &job.opts, job.samples) catch |e| {
+    var iot: Io.Threaded = .init(eng.gpa, .{});
+    defer iot.deinit();
+    const io = iot.io();
+    // Transcript.duration_ms = the utterance length (audio ms), not wall time.
+    const dur: u32 = @intCast((job.samples.len * 1000) / contracts.sample_rate_hz);
+    const text_opt = eng.transcribeSpan(io, eng.gpa, &job.opts, job.samples) catch |e| {
         job.sink.post(.{ .err = errFor(e) });
         return;
     };
-    const dur: u32 = @intCast(@max(0, std.time.milliTimestamp() - started));
     const text = text_opt orelse (eng.gpa.dupe(u8, "") catch {
         job.sink.post(.{ .err = mkErr(.internal, "oom") });
         return;
@@ -266,16 +286,25 @@ const StreamCtx = struct {
     sink: SttSink,
     gpa: std.mem.Allocator,
 
-    mutex: std.Thread.Mutex = .{},
-    cond: std.Thread.Condition = .{},
+    // Sync primitives are shared across the loop thread (push/finish/cancel)
+    // and the worker; each thread passes its OWN io (0.16 std.Io model).
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    /// io owned by the loop thread (created in openStreamFn); used by
+    /// push/finish/cancel to signal the worker without blocking on it.
+    loop_iot: Io.Threaded = undefined,
+    loop_io: Io = undefined,
+    /// io owned by the worker thread; set in `worker` before any feed, used by
+    /// the transcriber and the condition wait.
+    worker_io: Io = undefined,
+
     pending: std.ArrayList(i16) = .empty,
     finishing: bool = false,
     cancelled: bool = false,
-    thread: ?std.Thread = null,
 
     fn transcribe(self_ctx: *anyopaque, a: std.mem.Allocator, samples: []const i16) vad.TranscribeResult {
         const self: *StreamCtx = @ptrCast(@alignCast(self_ctx));
-        const text = self.eng.transcribeSpan(a, &self.opts, samples) catch {
+        const text = self.eng.transcribeSpan(self.worker_io, a, &self.opts, samples) catch {
             return .{ .text = "", .ok = false };
         };
         return .{ .text = text orelse "", .ok = true };
@@ -288,6 +317,11 @@ const StreamCtx = struct {
     }
 
     fn worker(self: *StreamCtx) void {
+        var iot: Io.Threaded = .init(self.gpa, .{});
+        defer iot.deinit();
+        self.worker_io = iot.io();
+        const io = self.worker_io;
+
         var prog = vad.Progressive.init(self.gpa, .{}, .{ .ctx = self, .func = transcribe });
         prog.on_segment = onSegment;
         prog.on_segment_ctx = self;
@@ -297,16 +331,16 @@ const StreamCtx = struct {
         defer scratch.deinit(self.gpa);
 
         while (true) {
-            self.mutex.lock();
+            self.mutex.lockUncancelable(io);
             while (self.pending.items.len == 0 and !self.finishing and !self.cancelled) {
-                self.cond.wait(&self.mutex);
+                self.cond.waitUncancelable(io, &self.mutex);
             }
             const cancelled = self.cancelled;
             const finishing = self.finishing;
             scratch.clearRetainingCapacity();
             scratch.appendSlice(self.gpa, self.pending.items) catch {};
             self.pending.clearRetainingCapacity();
-            self.mutex.unlock();
+            self.mutex.unlock(io);
 
             if (cancelled) {
                 self.sink.post(.{ .err = mkErr(.cancelled, "cancelled") });
@@ -316,12 +350,12 @@ const StreamCtx = struct {
 
             if (finishing) {
                 // Drain any last-moment pushes, then transcribe the tail.
-                self.mutex.lock();
+                self.mutex.lockUncancelable(io);
                 const more = self.pending.items.len > 0;
                 scratch.clearRetainingCapacity();
                 scratch.appendSlice(self.gpa, self.pending.items) catch {};
                 self.pending.clearRetainingCapacity();
-                self.mutex.unlock();
+                self.mutex.unlock(io);
                 if (more) prog.feed(scratch.items) catch {};
 
                 const full = prog.finish() catch "";
@@ -338,6 +372,7 @@ const StreamCtx = struct {
     fn destroy(self: *StreamCtx) void {
         const gpa = self.gpa;
         self.pending.deinit(gpa);
+        self.loop_iot.deinit();
         gpa.destroy(self);
     }
 };
@@ -346,17 +381,20 @@ fn openStreamFn(ctx: *anyopaque, opts: SttOpts, sink: SttSink) ?*contracts.Strea
     const eng = engineFromCtx(ctx);
     const s = eng.gpa.create(StreamCtx) catch return null;
     s.* = .{ .eng = eng, .opts = opts, .sink = sink, .gpa = eng.gpa };
+    s.loop_iot = .init(eng.gpa, .{});
+    s.loop_io = s.loop_iot.io();
     s.session = .{
         .ctx = s,
         .push_fn = streamPush,
         .finish_fn = streamFinish,
         .cancel_fn = streamCancel,
     };
-    s.thread = std.Thread.spawn(.{}, StreamCtx.worker, .{s}) catch {
+    const th = std.Thread.spawn(.{}, StreamCtx.worker, .{s}) catch {
+        s.loop_iot.deinit();
         eng.gpa.destroy(s);
         return null;
     };
-    s.thread.?.detach();
+    th.detach();
     return &s.session;
 }
 
@@ -366,27 +404,27 @@ fn streamCtx(ctx: *anyopaque) *StreamCtx {
 
 fn streamPush(ctx: *anyopaque, chunk: contracts.AudioChunk) void {
     const s = streamCtx(ctx);
-    s.mutex.lock();
-    defer s.mutex.unlock();
+    s.mutex.lockUncancelable(s.loop_io);
+    defer s.mutex.unlock(s.loop_io);
     if (s.finishing or s.cancelled) return;
     s.pending.appendSlice(s.gpa, chunk.samples) catch {};
-    s.cond.signal();
+    s.cond.signal(s.loop_io);
 }
 
 fn streamFinish(ctx: *anyopaque) void {
     const s = streamCtx(ctx);
-    s.mutex.lock();
-    defer s.mutex.unlock();
+    s.mutex.lockUncancelable(s.loop_io);
+    defer s.mutex.unlock(s.loop_io);
     s.finishing = true;
-    s.cond.signal();
+    s.cond.signal(s.loop_io);
 }
 
 fn streamCancel(ctx: *anyopaque) void {
     const s = streamCtx(ctx);
-    s.mutex.lock();
-    defer s.mutex.unlock();
+    s.mutex.lockUncancelable(s.loop_io);
+    defer s.mutex.unlock(s.loop_io);
     s.cancelled = true;
-    s.cond.signal();
+    s.cond.signal(s.loop_io);
 }
 
 // -------------------------------------------------------------------- errors
@@ -421,16 +459,19 @@ pub const BenchResult = struct {
 /// Dev benchmark: transcribe `samples` once and measure RTF for `model_id`.
 /// Blocking; run from a dev command or the env-gated test below.
 pub fn benchmark(gpa: std.mem.Allocator, models_dir: []const u8, model_id: []const u8, samples: []const i16) !BenchResult {
+    var iot: Io.Threaded = .init(gpa, .{});
+    defer iot.deinit();
+    const io = iot.io();
     var eng = WhisperEngine{ .gpa = gpa, .models_dir = try gpa.dupe(u8, models_dir) };
     defer {
         if (eng.ctx) |x| c.whisper_free(x);
         gpa.free(eng.models_dir);
     }
     var opts = SttOpts{ .engine = .whispercpp, .model = Buf(64).init(model_id) };
-    const started = std.time.milliTimestamp();
-    const text = try eng.transcribeSpan(gpa, &opts, samples);
+    const started = nowMs();
+    const text = try eng.transcribeSpan(io, gpa, &opts, samples);
     if (text) |t| gpa.free(t);
-    const dur: u32 = @intCast(@max(0, std.time.milliTimestamp() - started));
+    const dur: u32 = @intCast(@max(0, nowMs() - started));
     const audio_ms: u32 = @intCast((samples.len * 1000) / contracts.sample_rate_hz);
     return .{ .model = model_id, .audio_ms = audio_ms, .transcribe_ms = dur };
 }
@@ -477,7 +518,11 @@ test "jfk sample transcribes (env-gated: needs a model file)" {
     defer a.free(bytes);
     _ = try f.readPositionalAll(io, bytes, 0);
     const pcm = bytes[44..]; // skip WAV header
-    const samples = std.mem.bytesAsSlice(i16, pcm[0 .. pcm.len - (pcm.len % 2)]);
+    // Copy into a properly-aligned []i16 (bytesAsSlice yields align(1)).
+    const n_samples = pcm.len / 2;
+    const samples = try a.alloc(i16, n_samples);
+    defer a.free(samples);
+    @memcpy(std.mem.sliceAsBytes(samples), pcm[0 .. n_samples * 2]);
 
     const dir = std.fs.path.dirname(model_path) orelse ".";
     const name = std.fs.path.basename(model_path); // ggml-<id>.bin
