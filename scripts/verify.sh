@@ -34,13 +34,16 @@ if [[ "${1:-}" != "--no-gui" ]]; then
   if zig build -Dautomation=true >/dev/null 2>&1; then
     ./zig-out/bin/shriflow >/dev/null 2>&1 &
     app_pid=$!
-    sleep 3  # let the app bring up its automation server before we poll it
-    # Assert the main view rendered with no dispatch errors.
-    # A fresh install boots into onboarding (onboarding_done defaults false);
-    # assert the onboarding heading, which is the real default-boot surface.
-    if native automate wait >/dev/null 2>&1 \
-       && native automate assert 'Welcome to Shriflow' --timeout-ms 15000 >/dev/null 2>&1 \
-       && native automate assert --absent 'error event=' >/dev/null 2>&1; then
+    sleep 4  # let the app boot + write its first automation snapshot
+    native automate wait >/dev/null 2>&1 || true
+    # Read the snapshot file directly rather than `native automate assert`: the
+    # 15ms drain timer rebuilds the view ~66x/s and assert's poll races that
+    # rewrite (P5 makes the drain event-driven). A fresh install boots into
+    # onboarding; assert its heading + zero dispatch errors + the app is alive.
+    snap=.zig-cache/native-sdk-automation/snapshot.txt
+    if kill -0 "$app_pid" 2>/dev/null \
+       && grep -q 'Welcome to Shriflow' "$snap" 2>/dev/null \
+       && grep -q 'dispatch_errors=0' "$snap" 2>/dev/null; then
       printf '   \033[32mok\033[0m: automation smoke\n'
     else
       printf '   \033[31mFAIL\033[0m: automation smoke\n'; fail=1
