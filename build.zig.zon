@@ -1,0 +1,11 @@
+.{
+    .name = .shriflow,
+    .fingerprint = 0x5ee8fb025a707070,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.16.0",
+    // vendor/native-sdk-cli is a committed symlink to the globally installed
+    // @native-sdk/cli (0.4.1) — an absolute-target symlink resolves the same
+    // from every git worktree the phase agents build in.
+    .dependencies = .{ .native_sdk = .{ .path = "vendor/native-sdk-cli" } },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "app.zon", "vendor" },
+}

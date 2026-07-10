@@ -1,0 +1,13 @@
+<!-- Shriflow P0 shell view. P4 replaces this with the real main window
+     (history + stats + settings). Validate: native markup check src/app.native -->
+<column gap="16" padding="24">
+  <row cross="center" gap="8">
+    <text size="heading" grow="1">Welcome back, Shri</text>
+    <button size="sm" variant="ghost" on-press="tap">Settings</button>
+  </row>
+  <column grow="1" main="center" cross="center" gap="8">
+    <text foreground="text_muted">P0 scaffold - platform, engines, and UI land in wave 1.</text>
+    <text>{taps} taps recorded</text>
+  </column>
+  <status-bar>Shriflow P0 - state: {stateName} - boot ticks: {boot_ticks}</status-bar>
+</column>

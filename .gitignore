@@ -1,0 +1,8 @@
+.zig-cache/
+zig-out/
+.native/
+.DS_Store
+*.dmg
+# real API keys for latency fixtures
+.env
+.env.*
