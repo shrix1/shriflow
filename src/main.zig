@@ -45,9 +45,26 @@ const shell_scene: native_sdk.ShellConfig = .{ .windows = &shell_windows };
 
 // ------------------------------------------------------------ effect keys
 
-const boot_timer_key: u64 = 1;
+const poll_timer_key: u64 = 1; // repeating Bridge/engine-bus drain
 const dl_timer_key: u64 = 2;
 const clip_key: u64 = 3;
+
+// --------------------------------------------------- P3 runtime singletons
+// The platform (event tap, mic, HUD, Bridge — worker threads), the engine
+// result bus, and the per-utterance session live for the whole process and
+// have stable addresses, so they are file-scope singletons, NOT Model fields
+// (the Model is rebuilt every frame; g_session's audio buffer is ~3 MB).
+var g_platform: session.platform.Platform = .{};
+var g_bus: session.EngineBus = .{};
+var g_session: session.Session = .{};
+
+/// In-memory API-key cache, keyed by provider index (ui.providerIndex). M1
+/// populates it when the user saves a key; Keychain load-at-boot is a
+/// documented follow-on (needs a *Runtime, not reachable from update()).
+var g_keys: [ui.key_providers.len]contracts.Buf(256) = @splat(.{});
+
+/// Long-lived, thread-safe allocator engines keep worker/context state in.
+const engine_gpa = std.heap.smp_allocator;
 
 // ------------------------------------------------------------------ model
 
@@ -410,15 +427,265 @@ fn firstFormatterModel(engine: EngineId) contracts.Buf(64) {
 }
 
 fn boot(model: *Model, fx: *Effects) void {
-    _ = model;
-    // Proves the effects channel end-to-end; P3 repurposes this key as the
-    // Bridge fallback drain timer (contracts.poll_interval_ms).
+    // Bring up the platform (event tap + pre-warmed mic + HUD host) on the loop
+    // thread, then push the user's bindings so the hotkeys are live.
+    g_platform.start();
+    g_platform.cmd(.{ .set_dictation_binding = model.settings.dictation_binding });
+    g_platform.cmd(.{ .set_paste_last_binding = model.settings.paste_last_binding });
+
+    // The repeating drain: every poll_interval_ms, fold the platform Bridge and
+    // the engine bus into the app as ordinary Msgs (the fallback path that
+    // always works; P1's dispatch_async fast path is an optimization on top).
     fx.startTimer(.{
-        .key = boot_timer_key,
-        .interval_ms = 100,
-        .mode = .one_shot,
+        .key = poll_timer_key,
+        .interval_ms = contracts.poll_interval_ms,
+        .mode = .repeating,
         .on_fire = Effects.timerMsg(.poll_tick),
     });
+}
+
+// =========================================================== P3 drive loop
+
+/// Drain both event sources on the loop thread and process each. Called from
+/// the repeating `poll_tick` arm.
+fn drive(model: *Model, fx: *Effects) void {
+    var pbuf: [64]contracts.PlatformEvent = undefined;
+    while (true) {
+        const n = g_platform.drain(&pbuf);
+        for (pbuf[0..n]) |ev| handlePlatform(model, fx, ev);
+        if (n < pbuf.len) break;
+    }
+    var ebuf: [64]session.EngineEvent = undefined;
+    while (true) {
+        const n = g_bus.drain(&ebuf);
+        for (ebuf[0..n]) |ev| handleEngine(model, fx, ev);
+        if (n < ebuf.len) break;
+    }
+}
+
+fn sessionActive(model: *const Model) bool {
+    return switch (model.session_state) {
+        .idle, .card, .err => false,
+        else => true,
+    };
+}
+
+// ------------------------------------------------------- platform events
+
+fn handlePlatform(model: *Model, fx: *Effects, ev: contracts.PlatformEvent) void {
+    switch (ev) {
+        .hotkey => |h| switch (h.action) {
+            .down => beginRecording(model),
+            .up => finishRecording(model),
+            .tap => if (sessionActive(model)) finishRecording(model) else beginRecording(model),
+            .cancel => cancelSession(model),
+            .paste_last => pasteLast(model),
+        },
+        .audio_chunk => |c| if (model.session_state == .recording) g_session.pushAudio(c.samples),
+        .audio_level => |lvl| g_platform.hudLevel(lvl),
+        .inject_done => |o| onInjectDone(model, fx, o),
+        .permission => |pc| model.perms[permIndex(pc.kind)] = pc.state,
+        .binding_captured => |b| {
+            switch (model.capturing) {
+                .dictation => {
+                    model.settings.dictation_binding = b;
+                    g_platform.cmd(.{ .set_dictation_binding = b });
+                },
+                .paste_last => {
+                    model.settings.paste_last_binding = b;
+                    g_platform.cmd(.{ .set_paste_last_binding = b });
+                },
+                .none => {},
+            }
+            model.capturing = .none;
+        },
+        .panel => |a| switch (a) {
+            .cancel_pressed => cancelSession(model),
+            .confirm_pressed => finishRecording(model),
+            .copy_pressed => {}, // the shim copies the card text from the clipboard itself
+            .card_dismissed => {
+                if (model.session_state == .card) model.session_state = .idle;
+            },
+        },
+        .focus => {}, // unused: the injector re-probes focus internally
+        .mic_error => |m| failSession(model, m.slice()),
+    }
+}
+
+fn beginRecording(model: *Model) void {
+    // Only from a resting state; a key-down mid-session is ignored (no overlap).
+    if (sessionActive(model)) return;
+    _ = g_session.begin(model.settings, model.settings.delivery_mode, native_sdk.nowMs(), native_sdk.monotonicMs());
+    model.session_state = .recording;
+    g_platform.cmd(.start_mic);
+    g_platform.cmd(.{ .hud = .recording });
+}
+
+fn finishRecording(model: *Model) void {
+    if (model.session_state != .recording) return;
+    g_platform.cmd(.stop_mic);
+    g_session.spans.get(.record).end_ms = native_sdk.monotonicMs();
+    if (g_session.samples().len == 0) { // nothing captured — bail cleanly
+        model.session_state = .idle;
+        g_platform.cmd(.{ .hud = .hidden });
+        return;
+    }
+    model.session_state = .transcribing;
+    g_platform.cmd(.{ .hud = .processing });
+    kickoffTranscribe(model);
+}
+
+fn cancelSession(model: *Model) void {
+    g_session.seq +%= 1; // invalidate any in-flight async result
+    model.session_state = .idle;
+    g_platform.cmd(.stop_mic);
+    g_platform.cmd(.{ .hud = .hidden });
+}
+
+fn failSession(model: *Model, message: []const u8) void {
+    g_session.seq +%= 1;
+    model.session_state = .err;
+    g_platform.cmd(.stop_mic);
+    g_platform.cmd(.{ .hud = .{ .err = contracts.Buf(160).init(message) } });
+}
+
+fn pasteLast(model: *Model) void {
+    const text = model.newestText();
+    if (text.len == 0) return;
+    g_platform.cmd(.{ .inject = .{ .text = text } });
+}
+
+// ------------------------------------------------------- transcription
+
+fn kickoffTranscribe(model: *Model) void {
+    const eid = session.sttEngineId(&g_session);
+    const engine = session.stt.engineFor(engine_gpa, eid) orelse {
+        failSession(model, "Transcription engine unavailable");
+        return;
+    };
+    const key = g_keys[ui.providerIndex(eid)].slice();
+    const opts = session.sttOptsFor(&g_session, key);
+    g_session.spans.get(.stt).start_ms = native_sdk.monotonicMs();
+    // The engine copies the samples internally and posts exactly one terminal
+    // SttEvent to the bus from a worker thread; no new session can start while
+    // we're transcribing (state guard), so the buffer stays valid regardless.
+    engine.transcribe(g_session.samples(), opts, g_bus.sttSink());
+}
+
+// ------------------------------------------------------- engine results
+
+fn handleEngine(model: *Model, fx: *Effects, ev: session.EngineEvent) void {
+    switch (ev) {
+        .stt => |se| switch (se) {
+            .partial => {}, // realtime finals-injection is a follow-on; batch ignores partials
+            .done => |t| {
+                onSttDone(model, t.text);
+                contracts.event_alloc.free(t.text); // event_alloc-owned (contracts) — copied into session
+            },
+            .err => |e| onSttErr(model, e),
+        },
+        .fmt => |fe| switch (fe) {
+            .ok => |txt| {
+                onFmtDone(model, txt);
+                contracts.event_alloc.free(txt);
+            },
+            .fallback_raw => onFmtDone(model, g_session.raw()), // raw is session-owned; no free
+            .err => onFmtDone(model, g_session.raw()),
+        },
+        .download => |de| { // real P2b progress → the local-model manager rows
+            if (localIndex(de.model.slice())) |i| {
+                model.dl_pct[i] = @as(f32, @floatFromInt(de.pct)) / 100.0;
+                model.dl_state[i] = if (de.done) .installed else .downloading;
+            }
+        },
+    }
+    _ = fx;
+}
+
+fn onSttDone(model: *Model, text: []const u8) void {
+    if (model.session_state != .transcribing) return; // stale/cancelled
+    g_session.spans.get(.stt).end_ms = native_sdk.monotonicMs();
+    g_session.setRaw(text);
+    model.session_state = .formatting;
+    if (session.shouldFormat(&g_session, g_session.raw())) {
+        kickoffFormat(model);
+    } else {
+        // Skip the formatter: zero-duration format span, inject the raw text.
+        const now = native_sdk.monotonicMs();
+        g_session.spans.get(.format).start_ms = now;
+        g_session.spans.get(.format).end_ms = now;
+        injectFinal(model);
+    }
+}
+
+fn onSttErr(model: *Model, e: contracts.EngineError) void {
+    if (model.session_state != .transcribing) return;
+    // Offline fallback: a cloud failure with local fallback enabled → retry once
+    // locally (only if we weren't already local).
+    if (e.engine != .whispercpp and session.shouldFallbackLocal(&g_session)) {
+        g_session.active.stt_mode = .local; // this session now transcribes locally
+        kickoffTranscribe(model);
+        return;
+    }
+    failSession(model, e.detail.slice());
+}
+
+fn kickoffFormat(model: *Model) void {
+    const fid = g_session.active.formatter_engine;
+    const fmtr = session.format.formatterFor(engine_gpa, fid) orelse {
+        injectFinal(model); // no formatter available → inject raw
+        return;
+    };
+    const key = g_keys[ui.providerIndex(fid)].slice();
+    const fctx = contracts.FormatCtx{
+        .engine = fid,
+        .model = g_session.active.formatter_model,
+        .api_key = contracts.Buf(256).init(key),
+        .app_bundle_id = g_session.app_bundle,
+    };
+    g_session.spans.get(.format).start_ms = native_sdk.monotonicMs();
+    fmtr.format(g_session.raw(), fctx, g_bus.fmtSink());
+}
+
+fn onFmtDone(model: *Model, text: []const u8) void {
+    if (model.session_state != .formatting) return;
+    g_session.spans.get(.format).end_ms = native_sdk.monotonicMs();
+    g_session.setClean(text);
+    injectFinal(model);
+}
+
+// ------------------------------------------------------- injection + record
+
+fn injectFinal(model: *Model) void {
+    model.session_state = .injecting;
+    g_session.spans.get(.inject).start_ms = native_sdk.monotonicMs();
+    // Synchronous on the loop thread; the outcome comes back as .inject_done.
+    g_platform.cmd(.{ .inject = .{ .text = g_session.finalText() } });
+}
+
+fn onInjectDone(model: *Model, fx: *Effects, outcome: contracts.InjectOutcome) void {
+    if (model.session_state != .injecting) return;
+    const now = native_sdk.monotonicMs();
+    g_session.spans.get(.inject).end_ms = now;
+    g_session.spans.get(.total).end_ms = now;
+    g_session.outcome = outcome;
+    model.session_state = session.afterInject(outcome);
+
+    // No editable target (or a secure field): the text is the user's only copy,
+    // so put it on the clipboard BEFORE the card shows (the card's Copy reads it).
+    if (outcome == .no_target or outcome == .secure_field) {
+        fx.writeClipboard(.{ .key = clip_key, .text = g_session.finalText(), .on_result = Effects.clipboardMsg(.clip) });
+    }
+    g_platform.cmd(.{ .hud = session.hudAfterInject(outcome) });
+    recordHistory(model);
+}
+
+/// Update the live stats + (M1) the in-model history the main window shows.
+/// JSONL persistence via fx.writeFile is a documented follow-on.
+fn recordHistory(model: *Model) void {
+    if (!model.settings.history_enabled) return;
+    const words = session.history.wordsIn(g_session.finalText());
+    model.stats.total_words += words;
 }
 
 pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
@@ -520,13 +787,16 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
                 const idx = ui.providerIndex(model.key_edit);
                 const tail = draft[draft.len - @min(draft.len, 4) ..];
                 model.key_states[idx] = .{ .saved = true, .last4 = contracts.Buf(4).init(tail), .test_state = .idle };
+                // Cache the real key so the engine can use it this session
+                // (Keychain persist across restarts is a follow-on).
+                g_keys[idx] = contracts.Buf(256).init(draft);
                 model.key_draft.clear();
             }
         },
         .test_key => |id| {
             const idx = ui.providerIndex(id);
-            // Fake: a saved key "passes". P3 replaces with a real 1s micro-request.
-            model.key_states[idx].test_state = if (model.key_states[idx].saved) .ok else .fail;
+            // A cached key "passes"; a real 1 s micro-request is a follow-on.
+            model.key_states[idx].test_state = if (g_keys[idx].len > 0) .ok else .fail;
         },
 
         // ---- keybinds recorder ----
@@ -552,44 +822,33 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.route = .main;
         },
         .open_perm => |kind| {
-            // Fake: simulates the user granting in System Settings. P1 replaces
-            // this with PlatformCmd.open_settings_pane + a real .permission event.
-            model.perms[permIndex(kind)] = .granted;
+            // Open the right System Settings privacy pane; the actual grant
+            // arrives as a .permission event when P1 re-checks on app-activate.
+            g_platform.cmd(.{ .open_settings_pane = kind });
+            g_platform.cmd(.{ .request_permission = kind });
         },
-        .recheck_perms => {
-            for (&model.perms) |*p| p.* = .granted;
-        },
+        .recheck_perms => g_platform.cmd(.check_permissions),
         .playground_input => |edit| model.playground.apply(edit),
 
         // ---- tray / command-bar ----
         .show_main => model.route = .main,
-        .start_dictation => {}, // TODO(P3): session.begin() via the bridge
+        // Tray "Start dictation" toggles a session (no key held).
+        .start_dictation => if (sessionActive(model)) finishRecording(model) else beginRecording(model),
         .copy_last => fx.writeClipboard(.{
             .key = clip_key,
             .text = model.newestText(),
             .on_result = Effects.clipboardMsg(.clip),
         }),
-        .quit_app => {}, // TODO(P1/P3): PlatformCmd.quit_app
+        .quit_app => g_platform.cmd(.quit_app),
 
-        // ---- contract arms (wave-1 fills these) ----
+        // ---- P3 drive loop: drain the platform Bridge + engine bus ----
         .poll_tick => |timer| switch (timer.outcome) {
-            .fired => model.boot_ticks += 1,
+            .fired => drive(model, fx),
             .rejected => {},
         },
-        .platform => |ev| switch (ev) {
-            // The keybind recorder result from P1's capture flow lands here.
-            .binding_captured => |b| {
-                switch (model.capturing) {
-                    .dictation => model.settings.dictation_binding = b,
-                    .paste_last => model.settings.paste_last_binding = b,
-                    .none => {},
-                }
-                model.capturing = .none;
-            },
-            // Live TCC re-checks (P1 emits on app-activate).
-            .permission => |pc| model.perms[permIndex(pc.kind)] = pc.state,
-            else => {},
-        },
+        // Fast-path delivery (if registerDeliver is ever wired) routes through
+        // the same handler as the poll drain. In poll-only mode this is unreached.
+        .platform => |ev| handlePlatform(model, fx, ev),
         // P2b download progress feeds the local model manager rows.
         .download => |ev| {
             if (localIndex(ev.model.slice())) |i| {
