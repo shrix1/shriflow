@@ -1,6 +1,13 @@
+//! P4 view tests — exercise the real markup dispatch path (no GUI): build the
+//! view from a Model, find widgets by text/label/kind, dispatch the exact Msg a
+//! press/toggle/change would, and assert the model transition + re-render. This
+//! is the seam P3 relies on: the markup wires these Msgs, P3 fills the data.
+
 const std = @import("std");
 const native_sdk = @import("native_sdk");
 const main = @import("main.zig");
+const ui = @import("ui.zig");
+const contracts = @import("contracts.zig");
 
 const canvas = native_sdk.canvas;
 const testing = std.testing;
@@ -13,14 +20,14 @@ const AppMarkup = canvas.MarkupView(Model, Msg);
 
 fn buildTree(arena: std.mem.Allocator, model: *const Model) !AppUi.Tree {
     var view = try AppMarkup.init(arena, main.app_markup);
-    var ui = AppUi.init(arena);
-    const node = view.build(&ui, model) catch |err| {
+    var ui_builder = AppUi.init(arena);
+    const node = view.build(&ui_builder, model) catch |err| {
         if (err == error.MarkupBuild) {
             std.debug.print("app.native:{d}:{d}: {s}\n", .{ view.diagnostic.line, view.diagnostic.column, view.diagnostic.message });
         }
         return err;
     };
-    return ui.finalize(node);
+    return ui_builder.finalize(node);
 }
 
 fn findByText(widget: canvas.Widget, kind: canvas.WidgetKind, text: []const u8) ?canvas.Widget {
@@ -31,54 +38,258 @@ fn findByText(widget: canvas.Widget, kind: canvas.WidgetKind, text: []const u8) 
     return null;
 }
 
+fn findByLabel(widget: canvas.Widget, kind: canvas.WidgetKind, label: []const u8) ?canvas.Widget {
+    if (widget.kind == kind and std.mem.eql(u8, widget.semantics.label, label)) return widget;
+    for (widget.children) |child| {
+        if (findByLabel(child, kind, label)) |found| return found;
+    }
+    return null;
+}
+
+fn anyText(widget: canvas.Widget, text: []const u8) bool {
+    if (widget.kind == .text and std.mem.eql(u8, widget.text, text)) return true;
+    for (widget.children) |child| {
+        if (anyText(child, text)) return true;
+    }
+    return false;
+}
+
 fn expectByText(widget: canvas.Widget, kind: canvas.WidgetKind, text: []const u8) !canvas.Widget {
     return findByText(widget, kind, text) orelse {
-        std.debug.print("no {t} with text \"{s}\" - if you changed app.native, update this test\n", .{ kind, text });
+        std.debug.print("no {t} with text \"{s}\" - update this test if you changed app.native\n", .{ kind, text });
         return error.WidgetNotFound;
     };
 }
 
-// P0 pipeline stand-in: a Msg dispatched from the markup drives the model
-// through the typed dispatch path (the same seam P4's real views use).
-test "the shell view renders and dispatches through typed messages" {
+fn expectByLabel(widget: canvas.Widget, kind: canvas.WidgetKind, label: []const u8) !canvas.Widget {
+    return findByLabel(widget, kind, label) orelse {
+        std.debug.print("no {t} labeled \"{s}\"\n", .{ kind, label });
+        return error.WidgetNotFound;
+    };
+}
+
+// update() takes the effects channel; the arms exercised here are pure model
+// transitions that never touch fx (clipboard/timer arms are covered live by the
+// automation smoke, not this fx-less helper).
+fn dispatch(model: *Model, msg: Msg) void {
+    const App = native_sdk.UiApp(Model, Msg);
+    var fx: App.Effects = undefined;
+    main.update(model, msg, &fx);
+}
+
+// -------------------------------------------------------------------- main
+
+test "main window renders the greeting, stat rail, and history" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var model = main.initialModel();
-    var fx_stub: [0]u8 = undefined;
-    _ = &fx_stub;
+    model.route = .main;
 
-    var tree = try buildTree(arena, &model);
+    const tree = try buildTree(arena, &model);
     _ = try expectByText(tree.root, .text, "Welcome back, Shri");
-    _ = try expectByText(tree.root, .text, "0 taps recorded");
-
-    const button = try expectByText(tree.root, .button, "Settings");
-    dispatchForTest(&model, tree.msgForPointer(button.id, .up).?);
-    try testing.expectEqual(@as(i64, 1), model.taps);
-
-    tree = try buildTree(arena, &model);
-    _ = try expectByText(tree.root, .text, "1 taps recorded");
+    _ = try expectByText(tree.root, .text, "18,432"); // thousands(total_words)
+    _ = try expectByText(tree.root, .text, "total words");
+    _ = try expectByText(tree.root, .text, "Today"); // day-group header
+    try testing.expect(anyText(tree.root, "Let's ship the cream theme today and wire up the stat rail."));
 }
 
-test "the view lays out through the canvas engine" {
+test "the gear opens settings" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
     var model = main.initialModel();
-    const tree = try buildTree(arena_state.allocator(), &model);
+    model.route = .main;
 
-    var nodes: [128]canvas.WidgetLayoutNode = undefined;
-    const layout = try canvas.layoutWidgetTree(tree.root, native_sdk.geometry.RectF.init(0, 0, 960, 640), &nodes);
-    try testing.expect(layout.nodes.len > 0);
+    const tree = try buildTree(arena, &model);
+    const gear = try expectByLabel(tree.root, .button, "Settings");
+    dispatch(&model, tree.msgForPointer(gear.id, .up).?);
+    try testing.expectEqual(ui.Route.settings, model.route);
 }
 
-// update() takes the effects channel; tests that only exercise model
-// transitions pass a scratch Effects value the arm never uses.
-fn dispatchForTest(model: *Model, msg: Msg) void {
-    const App = native_sdk.UiApp(Model, Msg);
-    var fx: App.Effects = undefined;
-    // .tap and other pure arms never touch fx; arms that do are tested via
-    // the fake executor pattern (native-ui skill, "Test effects").
-    main.update(model, msg, &fx);
+test "deleting a history row drops it from the next render" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .main;
+
+    var tree = try buildTree(arena, &model);
+    const del = try expectByLabel(tree.root, .button, "Delete transcript");
+    dispatch(&model, tree.msgForPointer(del.id, .up).?);
+
+    // The first entry (id 1) is deleted; its text no longer renders.
+    tree = try buildTree(arena, &model);
+    try testing.expect(!anyText(tree.root, "Let's ship the cream theme today and wire up the stat rail."));
+}
+
+// ---------------------------------------------------------------- settings
+
+test "section tabs switch the settings body" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .settings;
+
+    var tree = try buildTree(arena, &model);
+    const tab = try expectByText(tree.root, .toggle_button, "Formatting");
+    dispatch(&model, tree.msgFor(tab.id, .toggle).?);
+    try testing.expectEqual(ui.SettingsSection.formatting, model.settings_section);
+
+    tree = try buildTree(arena, &model);
+    try testing.expect(anyText(tree.root, "Clean up transcripts"));
+}
+
+test "transcription mode switches to local and shows the model chips" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .settings;
+    model.settings_section = .transcription;
+
+    var tree = try buildTree(arena, &model);
+    const local = try expectByText(tree.root, .toggle_button, "Local");
+    dispatch(&model, tree.msgFor(local.id, .toggle).?);
+    try testing.expect(model.isLocal());
+
+    tree = try buildTree(arena, &model);
+    // Local model manager row for the default "Balanced" model.
+    _ = try expectByText(tree.root, .toggle_button, "Balanced");
+    try testing.expect(anyText(tree.root, "Model manager"));
+}
+
+test "opening the provider dropdown and picking an option updates settings" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .settings;
+    model.settings_section = .transcription;
+    model.open_picker = .cloud_engine; // the <if> renders the anchored menu
+
+    const tree = try buildTree(arena, &model);
+    const opt = try expectByText(tree.root, .menu_item, "OpenAI");
+    dispatch(&model, tree.msgForPointer(opt.id, .up).?);
+
+    try testing.expectEqual(contracts.EngineId.openai, model.settings.cloud_engine);
+    try testing.expectEqual(ui.Picker.none, model.open_picker); // picking closes it
+}
+
+test "the save-key button is disabled until the draft has text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .settings;
+    model.settings_section = .transcription;
+
+    var tree = try buildTree(arena, &model);
+    const save = try expectByText(tree.root, .button, "Save");
+    // Disabled control yields a null dispatch.
+    try testing.expect(tree.msgForPointer(save.id, .up) == null);
+
+    // Type into the draft; Save becomes live and stores a masked key.
+    model.key_draft.apply(.{ .insert_text = "gsk_live_test_key_9f3a" });
+    tree = try buildTree(arena, &model);
+    const save2 = try expectByText(tree.root, .button, "Save");
+    dispatch(&model, tree.msgForPointer(save2.id, .up).?);
+    try testing.expect(model.key_states[ui.providerIndex(.groq)].saved);
+}
+
+test "a behavior switch dispatches its toggle" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .settings;
+    model.settings_section = .behavior;
+    try testing.expect(model.historyEnabled()); // default on
+
+    const tree = try buildTree(arena, &model);
+    const sw = try expectByLabel(tree.root, .switch_control, "Save history");
+    dispatch(&model, tree.msgFor(sw.id, .change).?);
+    try testing.expect(!model.historyEnabled());
+}
+
+// ---------------------------------------------------------------- keybinds
+
+test "the keybind recorder captures a binding from P1's flow" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .settings;
+    model.settings_section = .keybinds;
+
+    var tree = try buildTree(arena, &model);
+    const record = try expectByText(tree.root, .button, "Record");
+    dispatch(&model, tree.msgForPointer(record.id, .up).?);
+    try testing.expect(model.capturingDictation());
+
+    tree = try buildTree(arena, &model);
+    try testing.expect(anyText(tree.root, "Listening… press keys"));
+
+    // P1 delivers the captured chord through the .platform event; it lands on
+    // the dictation binding and clears the recorder.
+    const chord = contracts.Binding{ .kind = .chord, .key_code = 49, .ctrl = true };
+    dispatch(&model, .{ .platform = .{ .binding_captured = chord } });
+    try testing.expectEqual(contracts.BindingKind.chord, model.settings.dictation_binding.kind);
+    try testing.expectEqual(ui.Capturing.none, model.capturing);
+}
+
+// -------------------------------------------------------------- onboarding
+
+test "onboarding renders three steps and finishes into the main window" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    // A fresh install is gated onto onboarding.
+    try testing.expectEqual(ui.Route.onboarding, model.route);
+
+    var tree = try buildTree(arena, &model);
+    _ = try expectByText(tree.root, .text, "Welcome to Shriflow");
+    try testing.expect(anyText(tree.root, "Microphone"));
+    try testing.expect(anyText(tree.root, "Accessibility"));
+    try testing.expect(anyText(tree.root, "Input Monitoring"));
+
+    // The per-step deep link grants that permission (fake stand-in for P1).
+    const open_mic = try expectByText(tree.root, .button, "Open Settings");
+    dispatch(&model, tree.msgForPointer(open_mic.id, .up).?);
+    try testing.expectEqual(contracts.PermState.granted, model.perms[0]);
+
+    tree = try buildTree(arena, &model);
+    const start = try expectByText(tree.root, .button, "Get started");
+    dispatch(&model, tree.msgForPointer(start.id, .up).?);
+    try testing.expect(model.settings.onboarding_done);
+    try testing.expectEqual(ui.Route.main, model.route);
+}
+
+// ------------------------------------------------------------------ layout
+
+test "each surface lays out through the canvas engine" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    inline for (.{ ui.Route.main, ui.Route.settings, ui.Route.onboarding }) |route| {
+        var model = main.initialModel();
+        model.route = route;
+        const tree = try buildTree(arena, &model);
+        var nodes: [512]canvas.WidgetLayoutNode = undefined;
+        const layout = try canvas.layoutWidgetTree(tree.root, native_sdk.geometry.RectF.init(0, 0, 960, 640), &nodes);
+        try testing.expect(layout.nodes.len > 0);
+    }
 }
