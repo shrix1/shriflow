@@ -30,6 +30,7 @@ pub fn shouldSkip(raw: []const u8) bool {
 
 test {
     _ = openai_compat;
+    _ = @import("net_fixture.zig"); // dev latency harness + test-key dispatcher
 }
 
 test "skip heuristic" {
