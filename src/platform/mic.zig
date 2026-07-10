@@ -1,13 +1,61 @@
-//! Mic capture via AudioUnit HAL — TODO(P1).
-//! Pre-warmed engine (instant start on key-down); 16 kHz mono i16 ring;
-//! RMS levels @ contracts.level_update_hz; device hot-swap on default-device
-//! change; chunks → Bridge as .audio_chunk.
+//! Mic capture via AudioUnit HAL (P1).
+//! The shim (panel_shim.m) owns the CoreAudio realtime unit and pre-warms it;
+//! it delivers 16 kHz mono float32 batches on a background queue to `onFrames`,
+//! which converts to i16, fills the STT ring, streams `.audio_chunk`, and
+//! emits `.audio_level` at contracts.level_update_hz — all via the Bridge, off
+//! the loop thread. Device hot-swap is handled inside the shim.
 
 const std = @import("std");
 const contracts = @import("../contracts.zig");
+const native_sdk = @import("native_sdk");
+const bus = @import("bus.zig");
 
-/// SPSC ring for PCM frames (audio thread writes, loop drains) —
-/// pure logic, unit-testable now.
+const FramesCb = *const fn (ctx: ?*anyopaque, samples: [*]const f32, n: usize, at_ms: u64) callconv(.c) void;
+
+extern fn shriflow_mic_prewarm() c_int;
+extern fn shriflow_mic_start(cb: FramesCb, ctx: ?*anyopaque) c_int;
+extern fn shriflow_mic_stop() void;
+extern fn shriflow_mic_teardown() void;
+
+/// Samples per RMS level update (16000 / 30 ≈ 533).
+pub const samples_per_level: usize = contracts.sample_rate_hz / contracts.level_update_hz;
+/// Samples per streamed audio chunk (~100 ms at 16 kHz).
+pub const chunk_samples: usize = contracts.sample_rate_hz / 10;
+/// Rotating chunk buffers so an emitted slice stays valid until the loop drains
+/// it (contract: "ring-backed; copy in the update arm"). 8 × 100 ms = 800 ms.
+const chunk_pool_len: usize = 8;
+
+// ---------------------------------------------------------- pure DSP (tested)
+
+/// Convert a normalized f32 sample to i16 with clamping (no wrap on overshoot).
+pub fn f32ToI16(x: f32) i16 {
+    const scaled = x * 32767.0;
+    if (scaled >= 32767.0) return 32767;
+    if (scaled <= -32768.0) return -32768;
+    return @intFromFloat(scaled);
+}
+
+/// Sliding RMS meter: push samples; returns a 0..1 level once each
+/// `samples_per_level` window fills, else null.
+pub const LevelMeter = struct {
+    acc: f64 = 0,
+    n: usize = 0,
+
+    pub fn push(self: *LevelMeter, s: i16) ?f32 {
+        const f: f64 = @as(f64, @floatFromInt(s)) / 32768.0;
+        self.acc += f * f;
+        self.n += 1;
+        if (self.n >= samples_per_level) {
+            const level: f32 = @floatCast(@sqrt(self.acc / @as(f64, @floatFromInt(self.n))));
+            self.acc = 0;
+            self.n = 0;
+            return level;
+        }
+        return null;
+    }
+};
+
+/// SPSC ring for PCM frames (STT consumer pops; P3 wires it) — pure logic.
 pub const Ring = struct {
     pub const cap = contracts.sample_rate_hz * 60; // 60 s of audio
     buf: [cap]i16 = @splat(0),
@@ -44,6 +92,97 @@ pub fn rms(samples: []const i16) f32 {
         acc += f * f;
     }
     return @floatCast(@sqrt(acc / @as(f64, @floatFromInt(samples.len))));
+}
+
+// ------------------------------------------------------------- mic lifecycle
+
+pub const Mic = struct {
+    poster: bus.Poster = .{},
+    ring: Ring = .{},
+    meter: LevelMeter = .{},
+
+    // Chunk staging: fill `staging`, flush to a pooled buffer, emit its slice.
+    staging: [chunk_samples]i16 = undefined,
+    staged: usize = 0,
+    pool: [chunk_pool_len][chunk_samples]i16 = undefined,
+    pool_idx: usize = 0,
+
+    running: std.atomic.Value(bool) = .init(false),
+
+    pub fn bind(self: *Mic, poster: bus.Poster) void {
+        self.poster = poster;
+    }
+
+    /// Pre-warm at launch so `start` on key-down meets budget_record_start_ms.
+    pub fn prewarm(_: *Mic) void {
+        _ = shriflow_mic_prewarm();
+    }
+
+    pub fn start(self: *Mic) void {
+        if (self.running.swap(true, .acq_rel)) return;
+        self.meter = .{};
+        self.staged = 0;
+        _ = shriflow_mic_start(onFrames, self);
+    }
+
+    pub fn stop(self: *Mic) void {
+        if (!self.running.swap(false, .acq_rel)) return;
+        shriflow_mic_stop();
+    }
+
+    pub fn teardown(_: *Mic) void {
+        shriflow_mic_teardown();
+    }
+
+    /// Called on the shim's mic drain queue (NOT the loop, NOT realtime).
+    fn onFrames(ctx: ?*anyopaque, samples: [*]const f32, n: usize, at_ms: u64) callconv(.c) void {
+        _ = at_ms; // shim passes 0; stamp locally
+        const self: *Mic = @ptrCast(@alignCast(ctx.?));
+        const now = native_sdk.monotonicMs();
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const s = f32ToI16(samples[i]);
+            _ = self.ring.push(&.{s});
+            if (self.meter.push(s)) |level| {
+                self.poster.post(.{ .audio_level = level });
+            }
+            self.staging[self.staged] = s;
+            self.staged += 1;
+            if (self.staged == chunk_samples) self.flushChunk(now);
+        }
+    }
+
+    fn flushChunk(self: *Mic, now: u64) void {
+        const dst = &self.pool[self.pool_idx];
+        @memcpy(dst[0..self.staged], self.staging[0..self.staged]);
+        self.poster.post(.{ .audio_chunk = .{ .samples = dst[0..self.staged], .at_ms = now } });
+        self.pool_idx = (self.pool_idx + 1) % chunk_pool_len;
+        self.staged = 0;
+    }
+};
+
+// -------------------------------------------------------------------- tests
+
+test "f32ToI16 clamps without wrapping" {
+    try std.testing.expectEqual(@as(i16, 0), f32ToI16(0));
+    try std.testing.expectEqual(@as(i16, 32767), f32ToI16(1.0));
+    try std.testing.expectEqual(@as(i16, 32767), f32ToI16(2.0)); // overshoot clamps
+    try std.testing.expectEqual(@as(i16, -32768), f32ToI16(-1.5));
+    try std.testing.expect(f32ToI16(0.5) > 16000 and f32ToI16(0.5) < 16600);
+}
+
+test "LevelMeter emits once per window and resets" {
+    var m = LevelMeter{};
+    var emitted: ?f32 = null;
+    var i: usize = 0;
+    while (i < samples_per_level) : (i += 1) {
+        if (m.push(32767)) |v| emitted = v;
+    }
+    try std.testing.expect(emitted != null);
+    try std.testing.expect(emitted.? > 0.9); // full-scale ≈ 1.0
+    try std.testing.expectEqual(@as(usize, 0), m.n); // reset for next window
+    // No premature emit before the window fills again.
+    try std.testing.expectEqual(@as(?f32, null), m.push(0));
 }
 
 test "ring roundtrip" {

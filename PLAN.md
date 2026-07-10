@@ -303,7 +303,24 @@ native-sdk.dev: /windows /capabilities /extensions /tray /skills /packaging /pac
 
 - **P0 (done, 2026-07-10):** scaffold ejected (`native eject`) so build.zig can link the Obj-C shim + ApplicationServices/CoreGraphics/AudioToolbox/IOKit and, behind `-Dlocal-stt`, whisper.cpp. SDK pinned via committed symlink `vendor/native-sdk-cli` (absolute-target → resolves from any worktree). `contracts.zig` frozen; the `Msg` union lives in `main.zig` (markup dispatch needs flat tags there) with the contract-required variants already present as no-op arms. Verified: `zig build`, `zig build test`, `native check`, and a live automation smoke (boot → tray installed → view asserts → clean stop) all green.
 - **Wave-1 file ownership:** only P4 edits `src/main.zig` + `src/app.native`; P1/P2a/P2b/P2c stay inside their own files/dirs and report any main.zig needs in their final summary.
-- **P1 (pending): HUD Path A/B decision** — record here.
+- **P1 — HUD Path A/B decision (2026-07-10): PATH B.** The HUD is a real
+  non-activating `NSPanel` created and drawn by the shim (panel_shim.m), not the
+  SDK-declared `hud` window of Path A. Rationale: (1) focus-steal is the #1 risk
+  (§6) and an `NSPanel` with `NSWindowStyleMaskNonactivatingPanel` +
+  `canBecomeKeyWindow == NO` + `.statusBar` level + collectionBehavior
+  {canJoinAllSpaces, fullScreenAuxiliary, stationary, ignoresCycle} cannot become
+  key/main *by construction* — no reliance on munging an SDK-owned window;
+  (2) Path A needs `Options.windows_fn`/`window_view` wired in src/main.zig,
+  which P1 does not own (frozen against P1 edits) — Path B is entirely inside
+  P1's files (panel.zig + panel_shim.m), host AND drawing, matching the P1 work
+  order and needing zero coordination with P4/P3; (3) the pill (✕ | waveform | ✓),
+  spinner, success/error, and fallback card are one AppKit `drawRect` fed from
+  theme.zig tokens (via exported Zig adapters — single source of truth) and the
+  tested placement math in panel.zig. **Cost:** the HUD is invisible to
+  `native automate` snapshots/screenshots (those cover SDK gpu_surface views
+  only), so HUD visual + focus-steal QA is manual (tests/platform-qa.md). P4's
+  planned "draw HUD contents into P1's host" is therefore unnecessary — P1 owns
+  HUD drawing end to end; P4/P3 talk only `PlatformCmd.hud`.
 
 - **Wave-1 launch BLOCKED (2026-07-10):** account **monthly spend limit** is hit — every subagent (research agents earlier, then the P1 worktree agent) dies instantly with "You've hit your monthly spend limit." The 5-agent parallel fleet cannot run until the limit is raised at claude.ai/settings/usage. Main session is unaffected, so phases that verify fully headlessly (P2c store, most of P2a, P4 UI, P2b logic) are being built directly in the main worktree meanwhile; P1 (needs real TCC grants + mic + event-tap hardware testing) waits for the fleet + a human at the keyboard.
 - **Toolchain note (from the dead P1 agent's partial output):** bare `native build --release` errors (optimize-mode `.any` hard-errors in the native_sdk dependency's own build.zig). Use `zig build` (what we use), `native build`, or `native build --release=safe|fast`. The app source compiles clean.
