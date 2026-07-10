@@ -64,6 +64,7 @@ pub fn engineShort(id: EngineId) []const u8 {
     return switch (id) {
         .whispercpp => "Whisper",
         .custom_compat => "Custom",
+        .vercel_gateway => "Gateway",
         else => engineName(id),
     };
 }
@@ -75,8 +76,9 @@ pub fn engineShort(id: EngineId) []const u8 {
 // field to configure it, so selecting it could only fail. It stays a valid
 // EngineId (usable once a base-URL setting lands) and keeps a key slot.
 pub const cloud_engines = [_]EngineId{ .groq, .openai, .mistral };
-/// Cleanup-LLM providers.
-pub const formatter_engines = [_]EngineId{ .groq, .cerebras, .gemini };
+/// Cleanup-LLM providers. Vercel AI Gateway is the default (one key, gpt-oss
+/// auto-routed to Cerebras/Groq with fallback); Groq is the one-key alt.
+pub const formatter_engines = [_]EngineId{ .vercel_gateway, .groq, .cerebras, .gemini };
 /// Every provider that can hold an API key (the Keys list).
 pub const key_providers = [_]EngineId{ .groq, .openai, .mistral, .cerebras, .gemini, .vercel_gateway, .custom_compat };
 
@@ -102,12 +104,19 @@ pub fn cloudModels(id: EngineId) []const ModelInfo {
 
 pub fn formatterModels(id: EngineId) []const ModelInfo {
     return switch (id) {
+        .vercel_gateway => &.{
+            .{ .id = "openai/gpt-oss-20b", .name = "GPT-OSS 20B (fast)" },
+            .{ .id = "openai/gpt-oss-120b", .name = "GPT-OSS 120B (quality)" },
+        },
         .groq => &.{
             .{ .id = "llama-3.1-8b-instant", .name = "Llama 3.1 8B Instant" },
             .{ .id = "gpt-oss-20b", .name = "GPT-OSS 20B" },
         },
         .cerebras => &.{.{ .id = "gpt-oss-120b", .name = "GPT-OSS 120B" }},
-        .gemini => &.{.{ .id = "gemini-2.5-flash-lite", .name = "Gemini 2.5 Flash-Lite" }},
+        .gemini => &.{
+            .{ .id = "gemini-3.1-flash-lite", .name = "Gemini 3.1 Flash-Lite" },
+            .{ .id = "gemini-2.5-flash-lite", .name = "Gemini 2.5 Flash-Lite" },
+        },
         .custom_compat => &.{.{ .id = "custom", .name = "Custom model" }},
         else => &.{},
     };

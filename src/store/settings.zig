@@ -185,6 +185,9 @@ test "defaults match plan" {
     const s = defaultSettings();
     try std.testing.expectEqual(contracts.EngineId.groq, s.cloud_engine);
     try std.testing.expect(s.formatter_enabled);
+    // Default formatter is the Vercel AI Gateway + a fast open model.
+    try std.testing.expectEqual(contracts.EngineId.vercel_gateway, s.formatter_engine);
+    try std.testing.expectEqualStrings("openai/gpt-oss-20b", s.formatter_model.slice());
     try std.testing.expectEqual(contracts.BindingKind.fn_key, s.dictation_binding.kind);
     try std.testing.expectEqualStrings("whisper-large-v3-turbo", s.cloud_model.slice());
 }

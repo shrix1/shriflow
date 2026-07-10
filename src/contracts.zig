@@ -416,8 +416,8 @@ pub const Settings = struct {
     local_model: Buf(64) = Buf(64).init("small-q5_1"),
 
     formatter_enabled: bool = true,
-    formatter_engine: EngineId = .groq,
-    formatter_model: Buf(64) = Buf(64).init("llama-3.1-8b-instant"),
+    formatter_engine: EngineId = .vercel_gateway,
+    formatter_model: Buf(64) = Buf(64).init("openai/gpt-oss-20b"),
 
     offline_fallback_to_local: bool = true,
 
