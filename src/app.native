@@ -1,13 +1,376 @@
-<!-- Shriflow P0 shell view. P4 replaces this with the real main window
-     (history + stats + settings). Validate: native markup check src/app.native -->
-<column gap="16" padding="24">
-  <row cross="center" gap="8">
-    <text size="heading" grow="1">Welcome back, Shri</text>
-    <button size="sm" variant="ghost" on-press="tap">Settings</button>
-  </row>
-  <column grow="1" main="center" cross="center" gap="8">
-    <text foreground="text_muted">P0 scaffold - platform, engines, and UI land in wave 1.</text>
-    <text>{taps} taps recorded</text>
-  </column>
-  <status-bar>Shriflow P0 - state: {stateName} - boot ticks: {boot_ticks}</status-bar>
+<!-- Shriflow main window (P4). One markup file, model-routed: the route field
+     picks main / settings / onboarding. Cream "paper" theme via ui.paperTokens().
+     Drive everything through Msgs + fake data — P3 wires the real store/engines.
+     Validate: native check  ·  Test: src/tests.zig -->
+<column background="background" grow="1">
+
+  <!-- ================================================================ MAIN -->
+  <if test="{routeMain}">
+    <column grow="1">
+      <row padding="24" cross="center" gap="12">
+        <column grow="1" gap="2">
+          <text size="heading">Welcome back, Shri</text>
+          <text foreground="text_muted">Here's everything you've dictated.</text>
+        </column>
+        <button variant="ghost" icon="settings" label="Settings" on-press="open_settings" />
+      </row>
+      <separator />
+      <row grow="1">
+        <!-- history -->
+        <column grow="1">
+          <if test="{hasHistory}">
+            <scroll grow="1">
+              <column padding="24" gap="8">
+                <for each="historyRows" key="key" as="r">
+                  <if test="{r.is_header}">
+                    <text foreground="text_muted" padding="8">{r.group}</text>
+                  </if>
+                  <else>
+                    <row background="surface" radius="md" padding="12" cross="center" gap="12" border-color="border">
+                      <column grow="1" gap="2">
+                        <text>{r.text}</text>
+                        <text foreground="text_muted">{r.meta}</text>
+                      </column>
+                      <text foreground="text_muted">{r.time}</text>
+                      <button variant="ghost" size="sm" icon="copy" label="Copy transcript" on-press="copy_entry:{r.id}" />
+                      <button variant="ghost" size="sm" icon="trash" label="Delete transcript" on-press="delete_entry:{r.id}" />
+                    </row>
+                  </else>
+                </for>
+              </column>
+            </scroll>
+          </if>
+          <else>
+            <column grow="1" main="center" cross="center" gap="8" padding="24">
+              <icon name="volume" width="32" height="32" foreground="text_muted" />
+              <text size="heading">No dictations yet</text>
+              <text foreground="text_muted">Hold your dictation key and start speaking.</text>
+            </column>
+          </else>
+        </column>
+        <!-- stat rail -->
+        <column width="248" padding="24" gap="28" background="surface_subtle">
+          <text foreground="text_muted">Your stats</text>
+          <column gap="2">
+            <text size="display">{thousands(totalWords)}</text>
+            <text foreground="text_muted">total words</text>
+          </column>
+          <column gap="2">
+            <text size="display">{avgWpm}</text>
+            <text foreground="text_muted">avg WPM</text>
+          </column>
+          <column gap="2">
+            <text size="display">{dayStreak}</text>
+            <text foreground="text_muted">day streak</text>
+          </column>
+        </column>
+      </row>
+      <status-bar>Shriflow — hold your key to dictate</status-bar>
+    </column>
+  </if>
+
+  <!-- ============================================================ SETTINGS -->
+  <if test="{routeSettings}">
+    <column grow="1">
+      <row padding="24" cross="center" gap="12">
+        <button variant="ghost" icon="chevron-left" label="Back" on-press="close_settings" />
+        <text size="heading" grow="1">Settings</text>
+      </row>
+      <row padding="24">
+        <toggle-group gap="4" label="Settings section">
+          <for each="sectionTabs" key="name" as="t">
+            <toggle-button selected="{t.selected}" on-toggle="select_section:{t.id}">{t.name}</toggle-button>
+          </for>
+        </toggle-group>
+      </row>
+      <separator />
+      <scroll grow="1">
+        <column padding="24" gap="24" width="640">
+
+          <!-- ----------------------------------------------- Transcription -->
+          <if test="{secTranscription}">
+            <column gap="24">
+              <column gap="8">
+                <text foreground="text_muted">Transcription mode</text>
+                <toggle-group gap="4" label="Transcription mode">
+                  <toggle-button selected="{isCloud}" on-toggle="set_mode_cloud">Cloud</toggle-button>
+                  <toggle-button selected="{isLocal}" on-toggle="set_mode_local">Local</toggle-button>
+                </toggle-group>
+              </column>
+
+              <if test="{isCloud}">
+                <column gap="8">
+                  <text foreground="text_muted">Provider</text>
+                  <stack>
+                    <select on-press="toggle_cloud_engine" placeholder="Transcription provider">{cloudEngineName}</select>
+                    <if test="{pkCloudEngine}">
+                      <dropdown-menu anchor="below" anchor-alignment="stretch" on-dismiss="close_picker">
+                        <for each="cloudEngineOptions" key="name" as="o">
+                          <menu-item selected="{o.selected}" on-press="pick_cloud_engine:{o.id}">{o.name}</menu-item>
+                        </for>
+                      </dropdown-menu>
+                    </if>
+                  </stack>
+                </column>
+                <column gap="8">
+                  <text foreground="text_muted">Model</text>
+                  <stack>
+                    <select on-press="toggle_cloud_model" placeholder="Transcription model">{cloudModelName}</select>
+                    <if test="{pkCloudModel}">
+                      <dropdown-menu anchor="below" anchor-alignment="stretch" on-dismiss="close_picker">
+                        <for each="cloudModelOptions" key="id" as="o">
+                          <menu-item selected="{o.selected}" on-press="pick_cloud_model:{o.id}">{o.name}</menu-item>
+                        </for>
+                      </dropdown-menu>
+                    </if>
+                  </stack>
+                </column>
+
+                <column gap="12">
+                  <text foreground="text_muted">API keys</text>
+                  <column gap="8" background="surface" radius="md" padding="16" border-color="border">
+                    <text>Key for {keyEditName}</text>
+                    <row gap="8" cross="center">
+                      <text-field grow="1" placeholder="Paste API key" text="{keyDraftText}" on-input="key_input" on-submit="save_key" label="API key" />
+                      <button variant="primary" on-press="save_key" disabled="{keyDraftEmpty}">Save</button>
+                    </row>
+                  </column>
+                  <column gap="4">
+                    <for each="providerRows" key="name" as="p">
+                      <row background="surface" radius="md" padding="12" cross="center" gap="12" border-color="border">
+                        <column grow="1" gap="2">
+                          <text>{p.name}</text>
+                          <text foreground="text_muted">{p.masked}</text>
+                        </column>
+                        <if test="{p.test_ok}">
+                          <text foreground="success">{p.test_label}</text>
+                        </if>
+                        <if test="{p.test_fail}">
+                          <text foreground="destructive">{p.test_label}</text>
+                        </if>
+                        <button variant="ghost" size="sm" on-press="edit_key:{p.id}">Edit</button>
+                        <button variant="outline" size="sm" on-press="test_key:{p.id}">Test</button>
+                      </row>
+                    </for>
+                  </column>
+                </column>
+              </if>
+              <else>
+                <column gap="16">
+                  <column gap="8">
+                    <text foreground="text_muted">On-device model</text>
+                    <toggle-group gap="4" label="Local model">
+                      <for each="localModelChips" key="id" as="o">
+                        <toggle-button selected="{o.selected}" on-toggle="pick_local_model:{o.id}">{o.name}</toggle-button>
+                      </for>
+                    </toggle-group>
+                  </column>
+                  <column gap="8">
+                    <text foreground="text_muted">Model manager</text>
+                    <for each="localDlRows" key="id" as="d">
+                      <column background="surface" radius="md" padding="12" gap="8" border-color="border">
+                        <row cross="center" gap="12">
+                          <column grow="1" gap="2">
+                            <text>{d.name}</text>
+                            <text foreground="text_muted">{d.size} · {d.id}</text>
+                          </column>
+                          <if test="{d.installed}">
+                            <text foreground="success">Installed</text>
+                          </if>
+                          <if test="{d.available}">
+                            <button variant="outline" size="sm" icon="download" on-press="download_model:{d.id}">Download</button>
+                          </if>
+                          <if test="{d.downloading}">
+                            <text foreground="text_muted">{d.pct_label}</text>
+                          </if>
+                        </row>
+                        <if test="{d.downloading}">
+                          <progress value="{d.pct}" />
+                        </if>
+                      </column>
+                    </for>
+                  </column>
+                </column>
+              </else>
+
+              <column gap="8">
+                <text foreground="text_muted">Realtime streaming provider</text>
+                <stack>
+                  <select on-press="toggle_realtime_engine" placeholder="Realtime provider">{realtimeEngineName}</select>
+                  <if test="{pkRealtimeEngine}">
+                    <dropdown-menu anchor="below" anchor-alignment="stretch" on-dismiss="close_picker">
+                      <for each="realtimeEngineOptions" key="name" as="o">
+                        <menu-item selected="{o.selected}" on-press="pick_realtime_engine:{o.id}">{o.name}</menu-item>
+                      </for>
+                    </dropdown-menu>
+                  </if>
+                </stack>
+              </column>
+            </column>
+          </if>
+
+          <!-- -------------------------------------------------- Formatting -->
+          <if test="{secFormatting}">
+            <column gap="24">
+              <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
+                <column grow="1" gap="2">
+                  <text>Clean up transcripts</text>
+                  <text foreground="text_muted">A fast LLM fixes grammar, punctuation, and fillers.</text>
+                </column>
+                <switch checked="{formatterEnabled}" on-change="toggle_formatter_enabled" label="Formatting enabled" />
+              </row>
+              <if test="{formatterEnabled}">
+                <column gap="8">
+                  <text foreground="text_muted">Provider</text>
+                  <stack>
+                    <select on-press="toggle_formatter_engine" placeholder="Formatting provider">{formatterEngineName}</select>
+                    <if test="{pkFormatterEngine}">
+                      <dropdown-menu anchor="below" anchor-alignment="stretch" on-dismiss="close_picker">
+                        <for each="formatterEngineOptions" key="name" as="o">
+                          <menu-item selected="{o.selected}" on-press="pick_formatter_engine:{o.id}">{o.name}</menu-item>
+                        </for>
+                      </dropdown-menu>
+                    </if>
+                  </stack>
+                </column>
+                <column gap="8">
+                  <text foreground="text_muted">Model</text>
+                  <stack>
+                    <select on-press="toggle_formatter_model" placeholder="Formatting model">{formatterModelName}</select>
+                    <if test="{pkFormatterModel}">
+                      <dropdown-menu anchor="below" anchor-alignment="stretch" on-dismiss="close_picker">
+                        <for each="formatterModelOptions" key="id" as="o">
+                          <menu-item selected="{o.selected}" on-press="pick_formatter_model:{o.id}">{o.name}</menu-item>
+                        </for>
+                      </dropdown-menu>
+                    </if>
+                  </stack>
+                </column>
+              </if>
+            </column>
+          </if>
+
+          <!-- ---------------------------------------------------- Keybinds -->
+          <if test="{secKeybinds}">
+            <column gap="12">
+              <text foreground="text_muted">Shortcuts</text>
+              <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
+                <column grow="1" gap="2">
+                  <text>Dictation key</text>
+                  <text foreground="text_muted">Hold to talk, tap to toggle.</text>
+                </column>
+                <if test="{capturingDictation}">
+                  <text foreground="accent">Listening… press keys</text>
+                  <button variant="ghost" size="sm" on-press="cancel_capture">Cancel</button>
+                </if>
+                <else>
+                  <text>{dictationLabel}</text>
+                  <button variant="outline" size="sm" on-press="capture_dictation">Record</button>
+                </else>
+              </row>
+              <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
+                <column grow="1" gap="2">
+                  <text>Paste last transcript</text>
+                  <text foreground="text_muted">Re-insert your most recent dictation.</text>
+                </column>
+                <if test="{capturingPasteLast}">
+                  <text foreground="accent">Listening… press keys</text>
+                  <button variant="ghost" size="sm" on-press="cancel_capture">Cancel</button>
+                </if>
+                <else>
+                  <text>{pasteLastLabel}</text>
+                  <button variant="outline" size="sm" on-press="capture_paste_last">Record</button>
+                </else>
+              </row>
+            </column>
+          </if>
+
+          <!-- ---------------------------------------------------- Behavior -->
+          <if test="{secBehavior}">
+            <column gap="12">
+              <text foreground="text_muted">Behavior</text>
+              <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
+                <column grow="1" gap="2">
+                  <text>Realtime dictation</text>
+                  <text foreground="text_muted">Stream finalized words as you speak.</text>
+                </column>
+                <switch checked="{realtimeOn}" on-change="toggle_realtime_mode" label="Realtime dictation" />
+              </row>
+              <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
+                <column grow="1" gap="2">
+                  <text>Launch at login</text>
+                  <text foreground="text_muted">Start Shriflow when you log in.</text>
+                </column>
+                <switch checked="{launchAtLogin}" on-change="toggle_launch_login" label="Launch at login" />
+              </row>
+              <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
+                <column grow="1" gap="2">
+                  <text>Offline fallback</text>
+                  <text foreground="text_muted">Retry locally when a cloud request fails.</text>
+                </column>
+                <switch checked="{offlineFallback}" on-change="toggle_offline_fallback" label="Offline fallback" />
+              </row>
+              <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
+                <column grow="1" gap="2">
+                  <text>Save history</text>
+                  <text foreground="text_muted">Keep dictations on this Mac. 100% local.</text>
+                </column>
+                <switch checked="{historyEnabled}" on-change="toggle_history" label="Save history" />
+              </row>
+              <row gap="12" padding="8">
+                <button variant="destructive" icon="trash" on-press="clear_history">Clear history</button>
+                <button variant="ghost" on-press="open_onboarding">Re-run setup</button>
+              </row>
+            </column>
+          </if>
+
+        </column>
+      </scroll>
+    </column>
+  </if>
+
+  <!-- ========================================================== ONBOARDING -->
+  <if test="{routeOnboarding}">
+    <scroll grow="1">
+      <column padding="32" gap="24" cross="center">
+        <column gap="4" cross="center">
+          <text size="heading">Welcome to Shriflow</text>
+          <text foreground="text_muted">Grant three permissions to start dictating.</text>
+        </column>
+        <stepper active="{grantedCount}">
+          <step>Microphone</step>
+          <step>Accessibility</step>
+          <step>Input Monitoring</step>
+        </stepper>
+        <column gap="12" width="560">
+          <for each="permSteps" key="title" as="s">
+            <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
+              <if test="{s.granted}">
+                <icon name="check-circle" foreground="success" width="20" height="20" />
+              </if>
+              <else>
+                <icon name="alert" foreground="warning" width="20" height="20" />
+              </else>
+              <column grow="1" gap="2">
+                <text>{s.title}</text>
+                <text foreground="text_muted">{s.desc}</text>
+              </column>
+              <text foreground="text_muted">{s.state_label}</text>
+              <button variant="outline" size="sm" icon="external-link" on-press="open_perm:{s.kind}">Open Settings</button>
+            </row>
+          </for>
+        </column>
+        <column gap="8" width="560">
+          <text foreground="text_muted">Try it out</text>
+          <text-field placeholder="Click here, then dictate to test…" text="{playgroundText}" on-input="playground_input" label="Dictation playground" />
+        </column>
+        <row gap="12" cross="center" width="560">
+          <button variant="ghost" on-press="recheck_perms">Re-check permissions</button>
+          <spacer grow="1" />
+          <button variant="primary" on-press="onboarding_finish">Get started</button>
+        </row>
+      </column>
+    </scroll>
+  </if>
+
 </column>

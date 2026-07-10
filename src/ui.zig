@@ -1,0 +1,508 @@
+//! P4 UI support: helper enums, seed/fake data, derived view-row builders, and
+//! the cream "paper" design tokens. main.zig owns Model/Msg/update (markup binds
+//! Model decls only), so the Model methods the markup binds live there and
+//! delegate to the pure builders here. Everything is fake/seed data — P3 wires
+//! the real store + engines + platform through the same Msg tags.
+
+const std = @import("std");
+const native_sdk = @import("native_sdk");
+const contracts = @import("contracts.zig");
+const theme = @import("theme.zig");
+
+const canvas = native_sdk.canvas;
+const EngineId = contracts.EngineId;
+const PermKind = contracts.PermKind;
+const PermState = contracts.PermState;
+const Binding = contracts.Binding;
+
+// ---------------------------------------------------------------- routing
+
+/// Top-level surface the main window shows (single-window model routing:
+/// markup binds one window's content, so settings + onboarding are in-window
+/// sections gated by an `<if>` on the route).
+pub const Route = enum { main, settings, onboarding };
+
+pub const SettingsSection = enum { transcription, formatting, keybinds, behavior };
+
+/// Which anchored dropdown picker is open (only one at a time).
+pub const Picker = enum {
+    none,
+    cloud_engine,
+    cloud_model,
+    realtime_engine,
+    formatter_engine,
+    formatter_model,
+};
+
+/// Which binding the keybind recorder is currently capturing for.
+pub const Capturing = enum { none, dictation, paste_last };
+
+/// Per-provider "Test key" result state.
+pub const TestState = enum { idle, testing, ok, fail };
+
+/// Local model download lifecycle.
+pub const DlState = enum { available, downloading, installed };
+
+// -------------------------------------------------------- display naming
+
+/// Human label for an engine id (dropdowns, provider rows, history meta).
+pub fn engineName(id: EngineId) []const u8 {
+    return switch (id) {
+        .groq => "Groq",
+        .openai => "OpenAI",
+        .mistral => "Mistral",
+        .elevenlabs => "ElevenLabs",
+        .deepgram => "Deepgram",
+        .custom_compat => "Custom (OpenAI-compatible)",
+        .whispercpp => "Whisper (local)",
+        .cerebras => "Cerebras",
+        .gemini => "Gemini",
+    };
+}
+
+/// Short label used in the compact history meta line.
+pub fn engineShort(id: EngineId) []const u8 {
+    return switch (id) {
+        .whispercpp => "Whisper",
+        .custom_compat => "Custom",
+        else => engineName(id),
+    };
+}
+
+// ---------------------------------------------------------- option lists
+
+/// The transcription engines offered in Cloud mode.
+pub const cloud_engines = [_]EngineId{ .groq, .openai, .mistral, .elevenlabs, .deepgram, .custom_compat };
+/// Streaming engines for realtime mode.
+pub const realtime_engines = [_]EngineId{ .deepgram, .elevenlabs, .openai };
+/// Cleanup-LLM providers.
+pub const formatter_engines = [_]EngineId{ .groq, .cerebras, .gemini, .custom_compat };
+/// Every provider that can hold an API key (the Keys list).
+pub const key_providers = [_]EngineId{ .groq, .deepgram, .openai, .mistral, .elevenlabs, .cerebras, .gemini, .custom_compat };
+
+pub const ModelInfo = struct { id: []const u8, name: []const u8 };
+
+/// STT model ids offered per cloud engine (seed catalog).
+pub fn cloudModels(id: EngineId) []const ModelInfo {
+    return switch (id) {
+        .groq => &.{
+            .{ .id = "whisper-large-v3-turbo", .name = "Whisper Large v3 Turbo" },
+            .{ .id = "whisper-large-v3", .name = "Whisper Large v3" },
+        },
+        .openai => &.{
+            .{ .id = "gpt-4o-transcribe", .name = "GPT-4o Transcribe" },
+            .{ .id = "gpt-4o-mini-transcribe", .name = "GPT-4o mini Transcribe" },
+            .{ .id = "whisper-1", .name = "Whisper v1" },
+        },
+        .mistral => &.{.{ .id = "voxtral-mini-transcribe-2", .name = "Voxtral Mini Transcribe 2" }},
+        .elevenlabs => &.{.{ .id = "scribe_v1", .name = "Scribe v1" }},
+        .deepgram => &.{
+            .{ .id = "nova-3", .name = "Nova-3" },
+            .{ .id = "flux-general-en", .name = "Flux (end-of-turn)" },
+        },
+        .custom_compat => &.{.{ .id = "custom", .name = "Custom model" }},
+        else => &.{},
+    };
+}
+
+pub fn realtimeModels(id: EngineId) []const ModelInfo {
+    return switch (id) {
+        .deepgram => &.{.{ .id = "nova-3", .name = "Nova-3" }},
+        .elevenlabs => &.{.{ .id = "scribe_v2_realtime", .name = "Scribe v2 Realtime" }},
+        .openai => &.{.{ .id = "gpt-4o-transcribe", .name = "GPT-4o Transcribe" }},
+        else => &.{},
+    };
+}
+
+pub fn formatterModels(id: EngineId) []const ModelInfo {
+    return switch (id) {
+        .groq => &.{
+            .{ .id = "llama-3.1-8b-instant", .name = "Llama 3.1 8B Instant" },
+            .{ .id = "gpt-oss-20b", .name = "GPT-OSS 20B" },
+        },
+        .cerebras => &.{.{ .id = "gpt-oss-120b", .name = "GPT-OSS 120B" }},
+        .gemini => &.{.{ .id = "gemini-2.5-flash-lite", .name = "Gemini 2.5 Flash-Lite" }},
+        .custom_compat => &.{.{ .id = "custom", .name = "Custom model" }},
+        else => &.{},
+    };
+}
+
+/// Resolve a model id to its display name within an engine's catalog.
+pub fn modelName(catalog: []const ModelInfo, id: []const u8) []const u8 {
+    for (catalog) |m| {
+        if (std.mem.eql(u8, m.id, id)) return m.name;
+    }
+    return id; // unknown id: show it raw rather than nothing
+}
+
+// --------------------------------------------------------- local models
+
+pub const LocalModelInfo = struct { id: []const u8, name: []const u8, size: []const u8, tier: []const u8 };
+
+pub const local_models = [_]LocalModelInfo{
+    .{ .id = "large-v3-turbo-q5_0", .name = "Quality", .size = "574 MB", .tier = "large-v3-turbo" },
+    .{ .id = "small-q5_1", .name = "Balanced", .size = "190 MB", .tier = "small" },
+    .{ .id = "base.en-q5_1", .name = "Light", .size = "60 MB", .tier = "base.en" },
+};
+
+/// Friendly name ("Quality"/"Balanced"/"Light") for a local model registry id.
+pub fn localModelName(id: []const u8) []const u8 {
+    for (local_models) |m| {
+        if (std.mem.eql(u8, m.id, id)) return m.name;
+    }
+    return id;
+}
+
+// --------------------------------------------------------- seed history
+
+pub const SeedEntry = struct {
+    id: u32,
+    group: []const u8, // day-group header label ("Today", "Yesterday", "July 6")
+    time: []const u8,
+    text: []const u8,
+    app: []const u8,
+    words: u32,
+    engine: EngineId,
+    deleted: bool = false,
+};
+
+pub const seed_history = [_]SeedEntry{
+    .{ .id = 1, .group = "Today", .time = "2:45 PM", .text = "Let's ship the cream theme today and wire up the stat rail.", .app = "Chrome", .words = 11, .engine = .groq },
+    .{ .id = 2, .group = "Today", .time = "1:12 PM", .text = "Reminder to review the pull request before the standup.", .app = "Slack", .words = 9, .engine = .groq },
+    .{ .id = 3, .group = "Today", .time = "10:03 AM", .text = "Draft the release notes for version zero point one.", .app = "Notes", .words = 9, .engine = .whispercpp },
+    .{ .id = 4, .group = "Yesterday", .time = "6:30 PM", .text = "The onboarding flow needs three permission steps.", .app = "Cursor", .words = 7, .engine = .groq },
+    .{ .id = 5, .group = "Yesterday", .time = "4:15 PM", .text = "Move the settings window into a secondary panel.", .app = "Mail", .words = 8, .engine = .deepgram },
+    .{ .id = 6, .group = "July 6", .time = "9:00 AM", .text = "Kick off the platform integration work this week.", .app = "Chrome", .words = 8, .engine = .groq },
+    .{ .id = 7, .group = "July 6", .time = "8:41 AM", .text = "Buy oat milk and coffee filters on the way home.", .app = "Notes", .words = 10, .engine = .whispercpp },
+};
+
+/// One rendered history row: either a day-group header or an entry. The
+/// markup renders the `<if r.is_header>` / `<else>` arms in one flat `for`.
+pub const HistRow = struct {
+    key: u32,
+    is_header: bool,
+    group: []const u8 = "",
+    id: u32 = 0,
+    text: []const u8 = "",
+    time: []const u8 = "",
+    meta: []const u8 = "",
+};
+
+/// Build the flat interleaved header+entry list from the (non-deleted) seed
+/// entries, inserting a header row whenever the day-group changes.
+pub fn buildHistoryRows(entries: []const SeedEntry, arena: std.mem.Allocator) []const HistRow {
+    var rows: std.ArrayList(HistRow) = .empty;
+    var last_group: []const u8 = "";
+    var key: u32 = 1;
+    for (entries) |e| {
+        if (e.deleted) continue;
+        if (!std.mem.eql(u8, e.group, last_group)) {
+            rows.append(arena, .{ .key = key, .is_header = true, .group = e.group }) catch return rows.items;
+            key += 1;
+            last_group = e.group;
+        }
+        const meta = std.fmt.allocPrint(arena, "{s} · {d} words · {s}", .{ e.app, e.words, engineShort(e.engine) }) catch "";
+        rows.append(arena, .{
+            .key = key,
+            .is_header = false,
+            .id = e.id,
+            .text = e.text,
+            .time = e.time,
+            .meta = meta,
+        }) catch return rows.items;
+        key += 1;
+    }
+    return rows.toOwnedSlice(arena) catch rows.items;
+}
+
+pub fn hasEntries(entries: []const SeedEntry) bool {
+    for (entries) |e| {
+        if (!e.deleted) return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------- derived view rows
+
+pub const SectionTab = struct { id: SettingsSection, name: []const u8, selected: bool };
+
+pub fn sectionTabs(current: SettingsSection, arena: std.mem.Allocator) []const SectionTab {
+    const defs = [_]struct { id: SettingsSection, name: []const u8 }{
+        .{ .id = .transcription, .name = "Transcription" },
+        .{ .id = .formatting, .name = "Formatting" },
+        .{ .id = .keybinds, .name = "Keybinds" },
+        .{ .id = .behavior, .name = "Behavior" },
+    };
+    const out = arena.alloc(SectionTab, defs.len) catch return &.{};
+    for (defs, 0..) |d, i| out[i] = .{ .id = d.id, .name = d.name, .selected = d.id == current };
+    return out;
+}
+
+pub const EngineOption = struct { id: EngineId, name: []const u8, selected: bool };
+
+pub fn engineOptions(list: []const EngineId, current: EngineId, arena: std.mem.Allocator) []const EngineOption {
+    const out = arena.alloc(EngineOption, list.len) catch return &.{};
+    for (list, 0..) |id, i| out[i] = .{ .id = id, .name = engineName(id), .selected = id == current };
+    return out;
+}
+
+pub const ModelOption = struct { id: []const u8, name: []const u8, selected: bool };
+
+pub fn modelOptions(catalog: []const ModelInfo, current: []const u8, arena: std.mem.Allocator) []const ModelOption {
+    const out = arena.alloc(ModelOption, catalog.len) catch return &.{};
+    for (catalog, 0..) |m, i| out[i] = .{ .id = m.id, .name = m.name, .selected = std.mem.eql(u8, m.id, current) };
+    return out;
+}
+
+pub const LocalModelOption = struct { id: []const u8, name: []const u8, size: []const u8, selected: bool };
+
+pub fn localModelOptions(current: []const u8, arena: std.mem.Allocator) []const LocalModelOption {
+    const out = arena.alloc(LocalModelOption, local_models.len) catch return &.{};
+    for (local_models, 0..) |m, i| out[i] = .{ .id = m.id, .name = m.name, .size = m.size, .selected = std.mem.eql(u8, m.id, current) };
+    return out;
+}
+
+// --------------------------------------------------------- provider rows
+
+pub const KeyState = struct {
+    saved: bool = false,
+    last4: contracts.Buf(4) = .{},
+    test_state: TestState = .idle,
+};
+
+pub const ProviderRow = struct {
+    id: EngineId,
+    name: []const u8,
+    saved: bool,
+    masked: []const u8, // "••••" style (ASCII dots) tail, or "Not set"
+    editing: bool,
+    test_label: []const u8,
+    test_ok: bool,
+    test_fail: bool,
+    testing: bool,
+};
+
+fn testLabel(s: TestState) []const u8 {
+    return switch (s) {
+        .idle => "",
+        .testing => "Testing…",
+        .ok => "Valid key",
+        .fail => "Invalid key",
+    };
+}
+
+pub fn providerRows(states: []const KeyState, editing: EngineId, arena: std.mem.Allocator) []const ProviderRow {
+    const out = arena.alloc(ProviderRow, key_providers.len) catch return &.{};
+    for (key_providers, 0..) |id, i| {
+        const st = states[i];
+        const masked = if (st.saved)
+            (std.fmt.allocPrint(arena, "....{s}", .{st.last4.slice()}) catch "....")
+        else
+            "Not set";
+        out[i] = .{
+            .id = id,
+            .name = engineName(id),
+            .saved = st.saved,
+            .masked = masked,
+            .editing = id == editing,
+            .test_label = testLabel(st.test_state),
+            .test_ok = st.test_state == .ok,
+            .test_fail = st.test_state == .fail,
+            .testing = st.test_state == .testing,
+        };
+    }
+    return out;
+}
+
+/// Index of a provider within `key_providers` (parallel to the KeyState array).
+pub fn providerIndex(id: EngineId) usize {
+    for (key_providers, 0..) |p, i| {
+        if (p == id) return i;
+    }
+    return 0;
+}
+
+// --------------------------------------------------- local download rows
+
+pub const LocalDlRow = struct {
+    id: []const u8,
+    name: []const u8,
+    size: []const u8,
+    installed: bool,
+    downloading: bool,
+    available: bool,
+    pct: f32,
+    pct_label: []const u8,
+};
+
+pub fn localDlRows(states: [local_models.len]DlState, pcts: [local_models.len]f32, arena: std.mem.Allocator) []const LocalDlRow {
+    const out = arena.alloc(LocalDlRow, local_models.len) catch return &.{};
+    for (local_models, 0..) |m, i| {
+        const pct = pcts[i];
+        out[i] = .{
+            .id = m.id,
+            .name = m.name,
+            .size = m.size,
+            .installed = states[i] == .installed,
+            .downloading = states[i] == .downloading,
+            .available = states[i] == .available,
+            .pct = pct,
+            .pct_label = std.fmt.allocPrint(arena, "{d}%", .{@as(u32, @intFromFloat(@round(pct * 100.0)))}) catch "",
+        };
+    }
+    return out;
+}
+
+// ------------------------------------------------------- binding labels
+
+/// ASCII-word label for a binding (never symbol glyphs — ⌘/⌥/⇧ are outside the
+/// bundled face and would render as tofu; the markup font-coverage guard
+/// rejects them). "Fn", or "Option Shift V".
+pub fn bindingLabel(b: Binding, arena: std.mem.Allocator) []const u8 {
+    if (b.kind == .fn_key) return "Fn / Globe";
+    var parts: std.ArrayList([]const u8) = .empty;
+    if (b.ctrl) parts.append(arena, "Control") catch {};
+    if (b.opt) parts.append(arena, "Option") catch {};
+    if (b.shift) parts.append(arena, "Shift") catch {};
+    if (b.cmd) parts.append(arena, "Command") catch {};
+    parts.append(arena, keyName(b.key_code)) catch {};
+    return std.mem.join(arena, " ", parts.items) catch keyName(b.key_code);
+}
+
+/// Minimal kVK_* → label map for the keys our default bindings use.
+fn keyName(key_code: u16) []const u8 {
+    return switch (key_code) {
+        9 => "V",
+        49 => "Space",
+        else => "Key",
+    };
+}
+
+// ------------------------------------------------------- onboarding steps
+
+pub const PermStep = struct {
+    kind: PermKind,
+    title: []const u8,
+    desc: []const u8,
+    granted: bool,
+    denied: bool,
+    state_label: []const u8,
+};
+
+fn permStateLabel(s: PermState) []const u8 {
+    return switch (s) {
+        .unknown => "Not requested",
+        .denied => "Denied",
+        .granted => "Granted",
+    };
+}
+
+pub fn permSteps(states: [3]PermState, arena: std.mem.Allocator) []const PermStep {
+    const defs = [_]struct { kind: PermKind, title: []const u8, desc: []const u8 }{
+        .{ .kind = .microphone, .title = "Microphone", .desc = "Capture your voice while you hold the dictation key." },
+        .{ .kind = .accessibility, .title = "Accessibility", .desc = "Insert the finished text into whatever app you're using." },
+        .{ .kind = .input_monitoring, .title = "Input Monitoring", .desc = "Detect the Fn / Globe key press that starts dictation." },
+    };
+    const out = arena.alloc(PermStep, defs.len) catch return &.{};
+    for (defs, 0..) |d, i| out[i] = .{
+        .kind = d.kind,
+        .title = d.title,
+        .desc = d.desc,
+        .granted = states[i] == .granted,
+        .denied = states[i] == .denied,
+        .state_label = permStateLabel(states[i]),
+    };
+    return out;
+}
+
+// -------------------------------------------------------------- tokens
+
+fn col(t: theme.Rgba) canvas.Color {
+    return canvas.Color.rgba(t.r, t.g, t.b, t.a);
+}
+
+/// The cream "paper" theme: cream canvas, ink text, muted captions, soft
+/// radii, oversized display numerals for the stat rail. Fixed (does not follow
+/// system dark mode) — Shriflow's main surfaces are always the paper theme.
+pub fn paperTokens() canvas.DesignTokens {
+    var t = canvas.DesignTokens.theme(.{ .color_scheme = .light });
+    t.colors.background = col(theme.canvas_bg);
+    t.colors.surface = col(theme.surface);
+    t.colors.surface_subtle = col(theme.surface_subtle);
+    t.colors.surface_pressed = col(theme.hairline);
+    t.colors.text = col(theme.ink);
+    t.colors.text_muted = col(theme.muted);
+    t.colors.border = col(theme.hairline);
+    t.colors.accent = col(theme.accent);
+    t.colors.accent_text = col(theme.canvas_bg);
+    t.colors.destructive = col(theme.hud_error);
+    t.colors.focus_ring = col(theme.muted);
+    t.colors.disabled = col(theme.surface_subtle);
+    // Soft paper radii on the 8-pt-ish grid.
+    t.radius = .{ .sm = 8, .md = 10, .lg = 14, .xl = 18 };
+    // Hero numerals for the stat rail; slightly tighter heading rung.
+    t.typography.heading_size = 26;
+    t.typography.display_size = 42;
+    return t;
+}
+
+test "history rows insert group headers" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const rows = buildHistoryRows(&seed_history, arena_state.allocator());
+    // First row is the "Today" header.
+    try std.testing.expect(rows[0].is_header);
+    try std.testing.expectEqualStrings("Today", rows[0].group);
+    // Three day-groups in the seed data → three header rows.
+    var headers: usize = 0;
+    for (rows) |r| {
+        if (r.is_header) headers += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), headers);
+}
+
+test "deleted entries drop out and can empty a group" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var entries = seed_history;
+    for (&entries) |*e| {
+        if (!std.mem.eql(u8, e.group, "July 6")) e.deleted = true;
+    }
+    const rows = buildHistoryRows(&entries, arena_state.allocator());
+    for (rows) |r| {
+        if (r.is_header) try std.testing.expectEqualStrings("July 6", r.group);
+    }
+    try std.testing.expect(hasEntries(&entries));
+}
+
+test "provider rows mask saved keys and mark the edited one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var states = [_]KeyState{.{}} ** key_providers.len;
+    states[0] = .{ .saved = true, .last4 = contracts.Buf(4).init("a96b"), .test_state = .ok };
+    const rows = providerRows(&states, .deepgram, arena_state.allocator());
+    try std.testing.expectEqual(EngineId.groq, rows[0].id);
+    try std.testing.expectEqualStrings("....a96b", rows[0].masked);
+    try std.testing.expect(rows[0].test_ok);
+    // deepgram is index 1 in key_providers and is the one being edited.
+    try std.testing.expect(rows[1].editing);
+    try std.testing.expectEqualStrings("Not set", rows[1].masked);
+}
+
+test "binding labels stay ASCII (no tofu glyphs)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("Fn / Globe", bindingLabel(.{ .kind = .fn_key }, a));
+    const chord = bindingLabel(.{ .kind = .chord, .key_code = 9, .opt = true, .shift = true }, a);
+    try std.testing.expectEqualStrings("Option Shift V", chord);
+    for (chord) |c| try std.testing.expect(c < 128);
+}
+
+test "paper tokens are cream, not white" {
+    const t = paperTokens();
+    // canvas_bg #FAF9F6 → red channel ~0.98, clearly not pure white surface.
+    try std.testing.expect(t.colors.background.r > 0.95);
+    try std.testing.expect(t.colors.background.b < t.colors.background.r); // warmer than blue
+    try std.testing.expectEqual(@as(f32, 42), t.typography.display_size);
+}
