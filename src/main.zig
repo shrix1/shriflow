@@ -154,4 +154,5 @@ test {
     _ = @import("tests.zig");
     _ = @import("contracts.zig");
     _ = @import("session.zig");
+    _ = @import("theme.zig");
 }
