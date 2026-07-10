@@ -34,7 +34,7 @@ pub const accent = Rgba.hex(0x1A1A1A); // minimal: near-black accents
 pub const hud_bg = Rgba.hex(0x161618).withAlpha(0.92);
 pub const hud_text = Rgba.hex(0xF5F5F5);
 pub const hud_muted = Rgba.hex(0x9A9AA0);
-pub const hud_cancel = Rgba.hex(0x3A3A3E); // ✕ chip
+pub const hud_cancel = Rgba.hex(0x44444A); // ✕ chip (subtle gray)
 pub const hud_confirm = Rgba.hex(0xFFFFFF); // ✓ chip
 pub const hud_wave = Rgba.hex(0xE8E8EC); // waveform bars
 pub const hud_error = Rgba.hex(0xE5533D);
@@ -46,13 +46,21 @@ pub const radius_sm: f32 = 8;
 pub const radius_md: f32 = 12;
 pub const grid: f32 = 8;
 
-// --- HUD geometry ----------------------------------------------------------
-pub const pill_width: f32 = 132;
-pub const pill_height: f32 = 40;
+// --- HUD geometry (redesigned pill: dark 210×48, thick equalizer bars) -----
+pub const pill_width: f32 = 210;
+pub const pill_height: f32 = 48;
 pub const pill_bottom_margin: f32 = 48; // gap above screen bottom
 pub const card_width: f32 = 380;
 pub const card_min_height: f32 = 120;
-pub const waveform_bars: usize = 16; // mirrors contracts.waveform_bars
+// Round ✕ / ✓ chips flanking the wave (32pt circles, 8pt inset from the edges).
+pub const chip_diameter: f32 = 32;
+pub const chip_pad: f32 = 8;
+// Equalizer wave: ~10 thick rounded bars rippling between the chips.
+pub const wave_bars: usize = 10;
+pub const wave_bar_width: f32 = 5;
+pub const wave_min_h: f32 = 6; // idle nub height
+pub const wave_max_h: f32 = 28; // full-level height
+pub const wave_inner_pad: f32 = 7; // gap between a chip and the wave block
 
 test "hex decode" {
     const std = @import("std");
