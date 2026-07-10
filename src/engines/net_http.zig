@@ -105,7 +105,7 @@ pub const Transport = struct {
 
 // ---------------------------------------------------------------- real client
 
-const io_supported = @import("builtin").target.cpu.arch != .wasm32;
+pub const io_supported = @import("builtin").target.cpu.arch != .wasm32;
 
 /// Real socket/TLS transport. One per engine, long-lived: it owns a
 /// `std.Io.Threaded` (the io backing every request) shared across worker
