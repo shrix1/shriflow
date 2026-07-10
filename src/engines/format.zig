@@ -28,6 +28,10 @@ pub fn shouldSkip(raw: []const u8) bool {
     return wordCount(raw) <= contracts.format_skip_max_words;
 }
 
+test {
+    _ = openai_compat;
+}
+
 test "skip heuristic" {
     try std.testing.expect(shouldSkip("ok"));
     try std.testing.expect(shouldSkip("send  it now"));

@@ -69,6 +69,20 @@ pub fn transition(state: contracts.SessionState, event: enum {
     };
 }
 
+// Test aggregator: pull every subsystem's tests into the graph (Zig only
+// runs tests in files reached via `_ = @import`). Each phase's tests run
+// whenever the session module is tested.
+test {
+    _ = platform;
+    _ = @import("platform/module.zig");
+    _ = @import("engines/stt.zig");
+    _ = @import("engines/format.zig");
+    _ = @import("store/settings.zig");
+    _ = @import("store/history.zig");
+    _ = @import("store/keys.zig");
+    _ = @import("telemetry.zig");
+}
+
 test "happy path walks the plan's flow" {
     var s: contracts.SessionState = .idle;
     inline for (.{ .key_down, .key_up_or_confirm, .stt_ok, .format_done, .injected }) |e| {

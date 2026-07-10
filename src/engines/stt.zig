@@ -24,6 +24,14 @@ pub fn engineFor(gpa: std.mem.Allocator, id: contracts.EngineId) ?contracts.SttE
     };
 }
 
+test {
+    _ = openai_compat;
+    _ = deepgram;
+    _ = elevenlabs;
+    _ = whispercpp;
+    _ = models;
+}
+
 test "registry dispatches without crashing (stubs return null)" {
     try std.testing.expectEqual(@as(?contracts.SttEngine, null), engineFor(std.testing.allocator, .groq));
     try std.testing.expectEqual(@as(?contracts.SttEngine, null), engineFor(std.testing.allocator, .whispercpp));

@@ -41,6 +41,15 @@ pub const Platform = struct {
     }
 };
 
+test {
+    _ = hotkeys;
+    _ = focus;
+    _ = inject;
+    _ = mic;
+    _ = permissions;
+    _ = panel;
+}
+
 test "platform stub" {
     var p = Platform{};
     p.start();
