@@ -22,12 +22,12 @@ visuals and focus-steal are manual-only.
 | Focus classify (editable/secure/settable roles), terminal typing preference | `focus.zig` | 4 |
 | Inject guard (secure/no-target/editable), method precedence, paste-last replay, remember | `inject.zig` | 6 |
 | Perm mappings (AV status, IOHID access), Settings deep-link URLs | `permissions.zig` | 3 |
-| HUD placement math: pickScreen (containment + nearest + empty), bottom-center origin (multi-display), card stacking | `panel.zig` | 5 |
+| HUD placement math: pickScreen (containment + nearest + empty), bottom-center origin (multi-display), card stacking; **wave math** (waveGain monotonic/clamped/silence→0, barHeight endpoints, barX fit/uniform-gap/symmetry) | `panel.zig` | 8 |
 | Bridge: FIFO roundtrip, partial-drain order, overflow drops oldest audio_level (never hotkey), audio can't displace a critical ring, **concurrent post/drain accounting**, hudVisible | `module.zig` | 7 |
 | CGEventMask bit packing | `mac.zig` | 1 |
 | Harness covers every PlatformCmd variant (comptime) | `harness.zig` | 1 |
 
-Run: `zig build test` (whole suite 85/85), `native check`, `zig build`.
+Run: `zig build test` (whole suite green), `native check`, `zig build`.
 
 ---
 
@@ -92,20 +92,49 @@ drained Bridge events.
       including non-text types).
 - [ ] `paste_last` re-injects the previous transcript.
 
-### HUD (Path B — focus-steal is the #1 risk)
+### HUD (Path B — redesigned pill; focus-steal is the #1 risk)
+The recording pill was redesigned (Change 3): a larger **dark 210×48 pill** with
+a **subtle gray ✕ circle** on the left (32 pt), a **row of ~10 thick rounded
+"equalizer" bars** rippling with the mic level in the center, and a **solid white
+✓ circle** on the right (32 pt). It is invisible to `native automate`, so verify
+by eye. Levels come from the live `audio_level` (RMS @ ~30 Hz).
+
+**Look**
+- [ ] Pill is the dark rounded 210×48 shape; ✕ sits in a subtle gray circle on
+      the left and ✓ in a solid white circle on the right, each ~32 pt.
+- [ ] The center is ~10 **thick, evenly spaced, rounded** bars — a crisp
+      equalizer, **not** thin sparse lines or dots, and not cramped/glitchy.
+- [ ] At silence the bars rest as a row of small **5×6 nubs** (a flat idle
+      floor) — neither a dead-flat line nor fully collapsed.
+
+**Ripple responsiveness**
+- [ ] Speaking makes the bars **ripple** left→right and rise with your voice;
+      louder speech pushes them toward full height (~28 pt) and they ease back
+      down smoothly on a pause — no lock-step flicker, stutter, or glitch.
+- [ ] A short loud syllable produces a visible travelling bump (the rolling-max
+      attack), not an instantaneous whole-row jump.
+
+**Chips / interaction (32 pt targets)**
+- [ ] Clicking the ✕ circle → `.panel{.cancel_pressed}`; clicking the ✓ circle →
+      `.panel{.confirm_pressed}`. The larger 32 pt chips are easy to hit.
+- [ ] Clicking the transparent area around the pill (and the gaps between bars)
+      passes through to the app below — hit-testing only claims the two chips.
+
+**Placement / focus (unchanged Path-B guarantees)**
 - [ ] Pill appears **bottom-center of the screen owning the frontmost window**;
       correct on a second display and after moving the frontmost window across
       displays.
 - [ ] Pill is visible **over a full-screen app** (Space).
-- [ ] **While the pill shows, typing in Chrome keeps going** — the HUD NEVER
+- [ ] **While the pill shows, typing in Chrome keeps going** — the HUD never
       becomes key/main and never steals focus (the core Path-B guarantee).
-- [ ] States render: recording (✕ | waveform | ✓), processing (spinner),
-      success (✓ flash, auto-hide ~600 ms), error (⚠ + message, auto-hide
-      ~2.5 s), and the fallback **card** (hint + transcript + Copy + ✕).
-- [ ] Clicking ✕ → `.panel{.cancel_pressed}`, ✓ → `.confirm_pressed`,
-      card Copy → `.copy_pressed`, card ✕ → `.card_dismissed`.
-- [ ] Clicking the transparent area around the pill passes through to the app
-      below (hit-testing only claims the drawn controls).
+
+**Other states**
+- [ ] Processing: a centered spinner (radius 10) rotates smoothly; the ✕ chip
+      stays on the left.
+- [ ] Success: a ✓ flashes and the pill auto-hides after ~600 ms.
+- [ ] Error: ⚠ + message on the red pill, auto-hides after ~2.5 s.
+- [ ] Fallback **card** (hint + transcript + Copy + ✕) is unchanged; card Copy →
+      `.copy_pressed`, card ✕ → `.card_dismissed`.
 
 ### Lifecycle
 - [ ] `set_accessory_mode(true)` hides the Dock icon; `(false)` shows it.
