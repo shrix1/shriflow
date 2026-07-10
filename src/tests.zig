@@ -265,9 +265,12 @@ test "onboarding renders three steps and finishes into the main window" {
     try testing.expect(anyText(tree.root, "Accessibility"));
     try testing.expect(anyText(tree.root, "Input Monitoring"));
 
-    // The per-step deep link grants that permission (fake stand-in for P1).
-    const open_mic = try expectByText(tree.root, .button, "Open Settings");
-    dispatch(&model, tree.msgForPointer(open_mic.id, .up).?);
+    // The "Open Settings" deep link exists per step (clicking it issues real
+    // platform commands — opens System Settings — so we don't drive it here).
+    _ = try expectByText(tree.root, .button, "Open Settings");
+    // A granted permission arrives as a .permission platform event (P1 emits it
+    // from the real TCC check); the onboarding chips reflect model.perms.
+    dispatch(&model, .{ .platform = .{ .permission = .{ .kind = .microphone, .state = .granted } } });
     try testing.expectEqual(contracts.PermState.granted, model.perms[0]);
 
     tree = try buildTree(arena, &model);

@@ -46,59 +46,96 @@ pub const EngineEvent = union(enum) {
     download: DownloadEvent,
 };
 
-/// Thread-safe FIFO for `EngineEvent`s. Bounded; on overflow it drops the
-/// OLDEST (counted) — engine terminals are rare and small, so overflow only
-/// happens under a partial flood, and losing an old interim never corrupts a
-/// terminal's accounting.
+/// Free any `event_alloc`-owned payload an event carries. The consumer
+/// (main.zig) normally frees these after copying; when the bus DROPS an event
+/// on overflow, or the app discards a STALE-seq event, we must free it here so
+/// the owned transcript/clean-text doesn't leak.
+pub fn freeOwned(ev: EngineEvent) void {
+    switch (ev) {
+        .stt => |s| switch (s) {
+            .done => |t| contracts.event_alloc.free(t.text),
+            .partial => |p| contracts.event_alloc.free(p.text),
+            .err => {},
+        },
+        .fmt => |f| switch (f) {
+            .ok => |t| contracts.event_alloc.free(t),
+            .fallback_raw, .err => {}, // not event_alloc-owned
+        },
+        .download => {},
+    }
+}
+
+/// A bus event tagged with the session `seq` it belongs to, so a stale worker's
+/// terminal (from a cancelled or older utterance) is dropped instead of being
+/// misattributed to the current session. See `Session.seq`.
+pub const Stamped = struct { seq: u64, ev: EngineEvent };
+
+/// Thread-safe FIFO for seq-stamped `EngineEvent`s. Bounded; on overflow it
+/// drops (and frees) the OLDEST — under a realtime partial flood a dropped
+/// interim is harmless, and freeing prevents an owned-payload leak.
 pub const EngineBus = struct {
     pub const cap = 128;
+    /// Round-robin stamp contexts (a worker holds a pointer to one until it
+    /// posts its terminal). 64 slots reuse only after 64 utterances — far more
+    /// than any worker outlives (HTTP budget ≤ 30 s), so no stale worker ever
+    /// reads a slot the loop has re-stamped for a newer session.
+    pub const stamp_slots = 64;
+
     mutex: SpinLock = .{},
-    items: [cap]EngineEvent = undefined,
+    items: [cap]Stamped = undefined,
     count: usize = 0,
     drops: usize = 0,
+    stamps: [stamp_slots]StampCtx = @splat(.{}),
 
-    pub fn post(self: *EngineBus, ev: EngineEvent) void {
+    const StampCtx = struct { bus: *EngineBus = undefined, seq: u64 = 0 };
+
+    pub fn post(self: *EngineBus, seq: u64, ev: EngineEvent) void {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.count == cap) {
-            std.mem.copyForwards(EngineEvent, self.items[0 .. cap - 1], self.items[1..cap]);
+            freeOwned(self.items[0].ev); // don't leak the evicted payload
+            std.mem.copyForwards(Stamped, self.items[0 .. cap - 1], self.items[1..cap]);
             self.count -= 1;
             self.drops += 1;
         }
-        self.items[self.count] = ev;
+        self.items[self.count] = .{ .seq = seq, .ev = ev };
         self.count += 1;
     }
 
-    pub fn drain(self: *EngineBus, out: []EngineEvent) usize {
+    pub fn drain(self: *EngineBus, out: []Stamped) usize {
         self.mutex.lock();
         defer self.mutex.unlock();
         const n = @min(self.count, out.len);
         @memcpy(out[0..n], self.items[0..n]);
         if (n < self.count) {
-            std.mem.copyForwards(EngineEvent, self.items[0 .. self.count - n], self.items[n..self.count]);
+            std.mem.copyForwards(Stamped, self.items[0 .. self.count - n], self.items[n..self.count]);
         }
         self.count -= n;
         return n;
     }
 
-    // Erased posters matching the contract sink signatures. Engines call these
-    // from worker threads; ctx is the *EngineBus.
+    // Erased posters: the stamp ctx carries the bus + the session seq. Engines
+    // call these from worker threads; ctx is a *StampCtx from `stamps`.
     fn postStt(ctx: *anyopaque, ev: SttEvent) void {
-        const self: *EngineBus = @ptrCast(@alignCast(ctx));
-        self.post(.{ .stt = ev });
+        const s: *StampCtx = @ptrCast(@alignCast(ctx));
+        s.bus.post(s.seq, .{ .stt = ev });
     }
     fn postFmt(ctx: *anyopaque, ev: FormatEvent) void {
-        const self: *EngineBus = @ptrCast(@alignCast(ctx));
-        self.post(.{ .fmt = ev });
+        const s: *StampCtx = @ptrCast(@alignCast(ctx));
+        s.bus.post(s.seq, .{ .fmt = ev });
     }
 
-    /// A `contracts.SttSink` that forwards into this bus.
-    pub fn sttSink(self: *EngineBus) contracts.SttSink {
-        return .{ .ctx = self, .post_fn = postStt };
+    /// A `contracts.SttSink` stamping every post with `seq`.
+    pub fn sttSink(self: *EngineBus, seq: u64) contracts.SttSink {
+        const slot = &self.stamps[seq % stamp_slots];
+        slot.* = .{ .bus = self, .seq = seq };
+        return .{ .ctx = slot, .post_fn = postStt };
     }
-    /// A `contracts.FormatSink` that forwards into this bus.
-    pub fn fmtSink(self: *EngineBus) contracts.FormatSink {
-        return .{ .ctx = self, .post_fn = postFmt };
+    /// A `contracts.FormatSink` stamping every post with `seq`.
+    pub fn fmtSink(self: *EngineBus, seq: u64) contracts.FormatSink {
+        const slot = &self.stamps[seq % stamp_slots];
+        slot.* = .{ .bus = self, .seq = seq };
+        return .{ .ctx = slot, .post_fn = postFmt };
     }
 };
 
@@ -236,10 +273,16 @@ pub fn hudAfterInject(outcome: contracts.InjectOutcome) contracts.HudState {
     };
 }
 
-/// Should we retry locally after a cloud STT error? (cloud engine failed, a
-/// local model is the configured fallback, and the user enabled it.)
-pub fn shouldFallbackLocal(s: *const Session) bool {
-    return s.active.stt_mode == .cloud and s.active.offline_fallback_to_local;
+/// Should we retry locally after a cloud STT error? Only for TRANSIENT
+/// failures (network/timeout/server/rate-limit) — an auth or bad-request error
+/// would fail locally too (or, in a cloud-only build, mask the real cause), so
+/// those surface to the user instead.
+pub fn shouldFallbackLocal(s: *const Session, kind: contracts.EngineErrorKind) bool {
+    if (s.active.stt_mode != .cloud or !s.active.offline_fallback_to_local) return false;
+    return switch (kind) {
+        .network, .server, .rate_limited => true,
+        else => false,
+    };
 }
 
 /// Pure transition table (P3 completes). Illegal transitions return null —
@@ -332,23 +375,34 @@ test "cancel is legal at every active stage" {
     }
 }
 
-test "engine bus fifo + sink forwarding" {
+test "engine bus fifo + stamped sink forwarding" {
     var b = EngineBus{};
-    b.sttSink().post(.{ .done = .{ .text = "hi", .duration_ms = 10, .engine = .groq } });
-    b.fmtSink().post(.fallback_raw);
-    var out: [8]EngineEvent = undefined;
+    b.sttSink(7).post(.{ .done = .{ .text = "hi", .duration_ms = 10, .engine = .groq } });
+    b.fmtSink(7).post(.fallback_raw);
+    var out: [8]Stamped = undefined;
     try std.testing.expectEqual(@as(usize, 2), b.drain(&out));
-    try std.testing.expectEqual(EngineEvent.stt, std.meta.activeTag(out[0]));
-    try std.testing.expectEqualStrings("hi", out[0].stt.done.text);
-    try std.testing.expectEqual(EngineEvent.fmt, std.meta.activeTag(out[1]));
+    try std.testing.expectEqual(@as(u64, 7), out[0].seq);
+    try std.testing.expectEqual(EngineEvent.stt, std.meta.activeTag(out[0].ev));
+    try std.testing.expectEqualStrings("hi", out[0].ev.stt.done.text);
+    try std.testing.expectEqual(EngineEvent.fmt, std.meta.activeTag(out[1].ev));
     try std.testing.expectEqual(@as(usize, 0), b.drain(&out));
+}
+
+test "engine bus stamps distinguish sessions (stale-result guard)" {
+    var b = EngineBus{};
+    b.sttSink(5).post(.{ .err = .{ .kind = .network, .engine = .groq } });
+    b.sttSink(6).post(.{ .err = .{ .kind = .network, .engine = .groq } });
+    var out: [4]Stamped = undefined;
+    try std.testing.expectEqual(@as(usize, 2), b.drain(&out));
+    try std.testing.expectEqual(@as(u64, 5), out[0].seq);
+    try std.testing.expectEqual(@as(u64, 6), out[1].seq);
 }
 
 test "engine bus overflow drops oldest, keeps accounting" {
     var b = EngineBus{};
-    for (0..EngineBus.cap + 10) |_| b.post(.{ .fmt = .fallback_raw });
+    for (0..EngineBus.cap + 10) |_| b.post(1, .{ .fmt = .fallback_raw });
     try std.testing.expectEqual(@as(usize, 10), b.drops);
-    var out: [EngineBus.cap]EngineEvent = undefined;
+    var out: [EngineBus.cap]Stamped = undefined;
     try std.testing.expectEqual(EngineBus.cap, b.drain(&out));
 }
 
@@ -358,13 +412,13 @@ test "engine bus concurrent post/drain never corrupts" {
     b.* = .{};
     const Producer = struct {
         fn run(bus: *EngineBus) void {
-            for (0..2000) |_| bus.post(.{ .fmt = .fallback_raw });
+            for (0..2000) |_| bus.post(1, .{ .fmt = .fallback_raw });
         }
     };
     var drained: usize = 0;
     const t1 = try std.Thread.spawn(.{}, Producer.run, .{b});
     const t2 = try std.Thread.spawn(.{}, Producer.run, .{b});
-    var out: [64]EngineEvent = undefined;
+    var out: [64]Stamped = undefined;
     for (0..3000) |_| drained += b.drain(&out);
     t1.join();
     t2.join();

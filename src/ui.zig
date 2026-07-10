@@ -72,11 +72,14 @@ pub fn engineShort(id: EngineId) []const u8 {
 // ---------------------------------------------------------- option lists
 
 /// The transcription engines offered in Cloud mode.
-pub const cloud_engines = [_]EngineId{ .groq, .openai, .mistral, .elevenlabs, .deepgram, .custom_compat };
+// `custom_compat` is intentionally NOT offered here: Settings has no base-URL
+// field to configure it, so selecting it could only fail. It stays a valid
+// EngineId (usable once a base-URL setting lands) and keeps a key slot.
+pub const cloud_engines = [_]EngineId{ .groq, .openai, .mistral, .elevenlabs, .deepgram };
 /// Streaming engines for realtime mode.
 pub const realtime_engines = [_]EngineId{ .deepgram, .elevenlabs, .openai };
 /// Cleanup-LLM providers.
-pub const formatter_engines = [_]EngineId{ .groq, .cerebras, .gemini, .custom_compat };
+pub const formatter_engines = [_]EngineId{ .groq, .cerebras, .gemini };
 /// Every provider that can hold an API key (the Keys list).
 pub const key_providers = [_]EngineId{ .groq, .deepgram, .openai, .mistral, .elevenlabs, .cerebras, .gemini, .custom_compat };
 

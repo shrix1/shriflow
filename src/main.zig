@@ -63,19 +63,21 @@ var g_session: session.Session = .{};
 /// documented follow-on (needs a *Runtime, not reachable from update()).
 var g_keys: [ui.key_providers.len]contracts.Buf(256) = @splat(.{});
 
+/// The most-recent finalized transcript — what "paste last transcript" (⌥⇧V)
+/// and the tray "Copy last transcript" replay. Set on every completed
+/// dictation; NOT the P4 seed history (which is UI demo data).
+var g_last_text: contracts.Buf(4096) = .{};
+
 /// Long-lived, thread-safe allocator engines keep worker/context state in.
 const engine_gpa = std.heap.smp_allocator;
 
 // ------------------------------------------------------------------ model
 
-/// Seed API-key state: Groq + Deepgram already configured (Groq validated), the
-/// rest empty — so the settings Keys list shows every affordance state.
-const default_key_states = blk: {
-    var s = [_]ui.KeyState{.{}} ** ui.key_providers.len;
-    s[0] = .{ .saved = true, .last4 = contracts.Buf(4).init("a96b"), .test_state = .ok }; // groq
-    s[1] = .{ .saved = true, .last4 = contracts.Buf(4).init("7d2f") }; // deepgram
-    break :blk s;
-};
+/// A fresh install has NO keys configured (the in-memory `g_keys` cache is
+/// empty), so the settings Keys list reflects that honestly — every provider
+/// shows "add a key" until the user saves one. (Was a demo seed that falsely
+/// claimed Groq/Deepgram were saved, contradicting Test.)
+const default_key_states = [_]ui.KeyState{.{}} ** ui.key_providers.len;
 
 pub const Msg = union(enum) {
     // --- navigation ---
@@ -178,14 +180,14 @@ pub const Model = struct {
     // API keys (seed)
     key_states: [ui.key_providers.len]ui.KeyState = default_key_states,
     key_edit: EngineId = .groq,
-    key_draft: canvas.TextBuffer(128) = .{},
+    key_draft: canvas.TextBuffer(256) = .{}, // modern sk-proj-… keys exceed 128
 
     // local model manager (seed: Quality available, Balanced installed, Light mid-download)
     dl_state: [ui.local_models.len]ui.DlState = .{ .available, .installed, .downloading },
     dl_pct: [ui.local_models.len]f32 = .{ 0, 1, 0.45 },
 
-    // onboarding (seed permission states show all three chips)
-    perms: [3]contracts.PermState = .{ .granted, .denied, .unknown },
+    // onboarding: unknown until boot()'s check_permissions reports real TCC state
+    perms: [3]contracts.PermState = .{ .unknown, .unknown, .unknown },
     playground: canvas.TextBuffer(256) = .{},
 
     // preserved P0 wiring
@@ -432,6 +434,9 @@ fn boot(model: *Model, fx: *Effects) void {
     g_platform.start();
     g_platform.cmd(.{ .set_dictation_binding = model.settings.dictation_binding });
     g_platform.cmd(.{ .set_paste_last_binding = model.settings.paste_last_binding });
+    // Reflect the real TCC state on the onboarding screen from the first frame
+    // (the .permission events land in handlePlatform → model.perms).
+    g_platform.cmd(.check_permissions);
 
     // The repeating drain: every poll_interval_ms, fold the platform Bridge and
     // the engine bus into the app as ordinary Msgs (the fallback path that
@@ -455,12 +460,41 @@ fn drive(model: *Model, fx: *Effects) void {
         for (pbuf[0..n]) |ev| handlePlatform(model, fx, ev);
         if (n < pbuf.len) break;
     }
-    var ebuf: [64]session.EngineEvent = undefined;
+    var ebuf: [64]session.Stamped = undefined;
     while (true) {
         const n = g_bus.drain(&ebuf);
-        for (ebuf[0..n]) |ev| handleEngine(model, fx, ev);
+        for (ebuf[0..n]) |item| handleEngine(model, fx, item);
         if (n < ebuf.len) break;
     }
+    // Tail-audio grace: after a key-up we keep the mic ring draining for a
+    // short window so the final ~100 ms chunk isn't clipped, then finalize.
+    if (g_finish_at_ms != 0 and native_sdk.monotonicMs() >= g_finish_at_ms) {
+        g_finish_at_ms = 0;
+        finalizeRecording(model);
+    }
+    // Deferred HUD hide: the shim auto-hides the success/err pill visually but
+    // never routes through Platform.cmd, so `esc_armed` would stay set (stealing
+    // the next Esc system-wide). This drives a real `.hud = .hidden` to disarm
+    // it — but never over an active session or the interactive fallback card.
+    if (g_hud_hide_at_ms != 0 and native_sdk.monotonicMs() >= g_hud_hide_at_ms) {
+        g_hud_hide_at_ms = 0;
+        if (!sessionActive(model) and model.session_state != .card) g_platform.cmd(.{ .hud = .hidden });
+    }
+}
+
+/// Grace window (ms) between key-up and starting transcription, so the last
+/// mic chunk (chunks are ~100 ms) is captured instead of dropped.
+const finish_grace_ms: u64 = 90;
+var g_finish_at_ms: u64 = 0;
+
+// Deferred HUD-hide deadlines (ms after the shim's own visual auto-hide, so the
+// ✓ flash / error text still shows) — see the drive() note above.
+const success_hud_ms: u64 = 700;
+const err_hud_ms: u64 = 2600;
+var g_hud_hide_at_ms: u64 = 0;
+
+fn scheduleHudHide(delay_ms: u64) void {
+    g_hud_hide_at_ms = native_sdk.monotonicMs() + delay_ms;
 }
 
 fn sessionActive(model: *const Model) bool {
@@ -476,12 +510,24 @@ fn handlePlatform(model: *Model, fx: *Effects, ev: contracts.PlatformEvent) void
     switch (ev) {
         .hotkey => |h| switch (h.action) {
             .down => beginRecording(model),
-            .up => finishRecording(model),
-            .tap => if (sessionActive(model)) finishRecording(model) else beginRecording(model),
+            .up => requestFinish(model),
+            // The tap thread posts BOTH .down (press) and .tap (<300 ms release)
+            // for a quick tap. .down already started recording, so the .tap that
+            // belongs to THIS press (elapsed < threshold since record-start) must
+            // NOT stop it — that's toggle-ON. A later tap (elapsed ≥ threshold)
+            // stops the toggle session.
+            .tap => if (sessionActive(model)) {
+                const elapsed = native_sdk.monotonicMs() -| g_session.spans.get(.record).start_ms;
+                if (elapsed >= @as(u64, contracts.hold_tap_threshold_ms)) requestFinish(model);
+            } else beginRecording(model),
             .cancel => cancelSession(model),
-            .paste_last => pasteLast(model),
+            .paste_last => pasteLast(),
         },
-        .audio_chunk => |c| if (model.session_state == .recording) g_session.pushAudio(c.samples),
+        .audio_chunk => |c| if (model.session_state == .recording) {
+            g_session.pushAudio(c.samples);
+            // Hard cap (90 s) reached: finalize now instead of silently dropping.
+            if (g_session.samples().len >= session.max_batch_samples) requestFinish(model);
+        },
         .audio_level => |lvl| g_platform.hudLevel(lvl),
         .inject_done => |o| onInjectDone(model, fx, o),
         .permission => |pc| model.perms[permIndex(pc.kind)] = pc.state,
@@ -501,29 +547,44 @@ fn handlePlatform(model: *Model, fx: *Effects, ev: contracts.PlatformEvent) void
         },
         .panel => |a| switch (a) {
             .cancel_pressed => cancelSession(model),
-            .confirm_pressed => finishRecording(model),
+            .confirm_pressed => requestFinish(model),
             .copy_pressed => {}, // the shim copies the card text from the clipboard itself
             .card_dismissed => {
-                if (model.session_state == .card) model.session_state = .idle;
+                // Dismiss returns both the fallback card and a lingering error
+                // state to idle (an .err otherwise sticks with no dismiss path).
+                if (model.session_state == .card or model.session_state == .err) model.session_state = .idle;
             },
         },
         .focus => {}, // unused: the injector re-probes focus internally
-        .mic_error => |m| failSession(model, m.slice()),
+        // A mic/tap-unavailable error only fails an ACTIVE session. At boot/idle
+        // (e.g. the event tap can't start before Input Monitoring is granted)
+        // the onboarding permission steps surface it — don't flash an error HUD.
+        .mic_error => |m| if (sessionActive(model)) failSession(model, m.slice()),
     }
 }
 
 fn beginRecording(model: *Model) void {
     // Only from a resting state; a key-down mid-session is ignored (no overlap).
     if (sessionActive(model)) return;
+    g_finish_at_ms = 0; // clear any stale grace/hide deadlines from the last session
+    g_hud_hide_at_ms = 0;
     _ = g_session.begin(model.settings, model.settings.delivery_mode, native_sdk.nowMs(), native_sdk.monotonicMs());
     model.session_state = .recording;
     g_platform.cmd(.start_mic);
     g_platform.cmd(.{ .hud = .recording });
 }
 
-fn finishRecording(model: *Model) void {
+/// Key-up / tap-stop / ✓: stop the mic but keep the session in `.recording`
+/// for a short grace so trailing audio chunks still accumulate; `drive()`
+/// calls `finalizeRecording` once the grace expires.
+fn requestFinish(model: *Model) void {
     if (model.session_state != .recording) return;
     g_platform.cmd(.stop_mic);
+    g_finish_at_ms = native_sdk.monotonicMs() + finish_grace_ms;
+}
+
+fn finalizeRecording(model: *Model) void {
+    if (model.session_state != .recording) return; // cancelled during grace
     g_session.spans.get(.record).end_ms = native_sdk.monotonicMs();
     if (g_session.samples().len == 0) { // nothing captured — bail cleanly
         model.session_state = .idle;
@@ -537,6 +598,7 @@ fn finishRecording(model: *Model) void {
 
 fn cancelSession(model: *Model) void {
     g_session.seq +%= 1; // invalidate any in-flight async result
+    g_finish_at_ms = 0; // abort a pending grace-finalize
     model.session_state = .idle;
     g_platform.cmd(.stop_mic);
     g_platform.cmd(.{ .hud = .hidden });
@@ -544,15 +606,16 @@ fn cancelSession(model: *Model) void {
 
 fn failSession(model: *Model, message: []const u8) void {
     g_session.seq +%= 1;
+    g_finish_at_ms = 0;
     model.session_state = .err;
     g_platform.cmd(.stop_mic);
     g_platform.cmd(.{ .hud = .{ .err = contracts.Buf(160).init(message) } });
+    scheduleHudHide(err_hud_ms);
 }
 
-fn pasteLast(model: *Model) void {
-    const text = model.newestText();
-    if (text.len == 0) return;
-    g_platform.cmd(.{ .inject = .{ .text = text } });
+fn pasteLast() void {
+    if (g_last_text.len == 0) return; // nothing dictated yet
+    g_platform.cmd(.{ .inject = .{ .text = g_last_text.slice() } });
 }
 
 // ------------------------------------------------------- transcription
@@ -567,20 +630,30 @@ fn kickoffTranscribe(model: *Model) void {
     const opts = session.sttOptsFor(&g_session, key);
     g_session.spans.get(.stt).start_ms = native_sdk.monotonicMs();
     // The engine copies the samples internally and posts exactly one terminal
-    // SttEvent to the bus from a worker thread; no new session can start while
-    // we're transcribing (state guard), so the buffer stays valid regardless.
-    engine.transcribe(g_session.samples(), opts, g_bus.sttSink());
+    // SttEvent to the bus from a worker thread, stamped with this session's seq
+    // so a stale result is dropped by handleEngine.
+    engine.transcribe(g_session.samples(), opts, g_bus.sttSink(g_session.seq));
 }
 
 // ------------------------------------------------------- engine results
 
-fn handleEngine(model: *Model, fx: *Effects, ev: session.EngineEvent) void {
-    switch (ev) {
+fn handleEngine(model: *Model, fx: *Effects, item: session.Stamped) void {
+    _ = fx;
+    // Drop a stale worker's result (from a cancelled or older utterance): its
+    // seq won't match the current session. Free any owned payload so the late
+    // transcript/clean-text doesn't leak.
+    if (item.seq != g_session.seq) {
+        session.freeOwned(item.ev);
+        return;
+    }
+    switch (item.ev) {
         .stt => |se| switch (se) {
-            .partial => {}, // realtime finals-injection is a follow-on; batch ignores partials
+            // Batch ignores interims (realtime finals-injection is a follow-on);
+            // still free the event_alloc-owned partial text.
+            .partial => |p| contracts.event_alloc.free(p.text),
             .done => |t| {
                 onSttDone(model, t.text);
-                contracts.event_alloc.free(t.text); // event_alloc-owned (contracts) — copied into session
+                contracts.event_alloc.free(t.text); // event_alloc-owned — copied into session
             },
             .err => |e| onSttErr(model, e),
         },
@@ -599,7 +672,6 @@ fn handleEngine(model: *Model, fx: *Effects, ev: session.EngineEvent) void {
             }
         },
     }
-    _ = fx;
 }
 
 fn onSttDone(model: *Model, text: []const u8) void {
@@ -620,9 +692,10 @@ fn onSttDone(model: *Model, text: []const u8) void {
 
 fn onSttErr(model: *Model, e: contracts.EngineError) void {
     if (model.session_state != .transcribing) return;
-    // Offline fallback: a cloud failure with local fallback enabled → retry once
-    // locally (only if we weren't already local).
-    if (e.engine != .whispercpp and session.shouldFallbackLocal(&g_session)) {
+    // Offline fallback: a TRANSIENT cloud failure with local fallback enabled →
+    // retry once locally (only if we weren't already local; auth/bad-request
+    // errors surface instead of being masked).
+    if (e.engine != .whispercpp and session.shouldFallbackLocal(&g_session, e.kind)) {
         g_session.active.stt_mode = .local; // this session now transcribes locally
         kickoffTranscribe(model);
         return;
@@ -644,7 +717,7 @@ fn kickoffFormat(model: *Model) void {
         .app_bundle_id = g_session.app_bundle,
     };
     g_session.spans.get(.format).start_ms = native_sdk.monotonicMs();
-    fmtr.format(g_session.raw(), fctx, g_bus.fmtSink());
+    fmtr.format(g_session.raw(), fctx, g_bus.fmtSink(g_session.seq));
 }
 
 fn onFmtDone(model: *Model, text: []const u8) void {
@@ -671,21 +744,27 @@ fn onInjectDone(model: *Model, fx: *Effects, outcome: contracts.InjectOutcome) v
     g_session.outcome = outcome;
     model.session_state = session.afterInject(outcome);
 
+    // Remember this transcript for paste-last / copy-last regardless of where it
+    // landed (injected, or clipboard when there was no editable target).
+    g_last_text.set(g_session.finalText());
+
     // No editable target (or a secure field): the text is the user's only copy,
     // so put it on the clipboard BEFORE the card shows (the card's Copy reads it).
     if (outcome == .no_target or outcome == .secure_field) {
         fx.writeClipboard(.{ .key = clip_key, .text = g_session.finalText(), .on_result = Effects.clipboardMsg(.clip) });
     }
     g_platform.cmd(.{ .hud = session.hudAfterInject(outcome) });
-    recordHistory(model);
+    // Disarm Esc after the shim's ~600 ms ✓ flash (see scheduleHudHide).
+    if (outcome == .injected) scheduleHudHide(success_hud_ms);
+    recordHistory(model, outcome);
 }
 
-/// Update the live stats + (M1) the in-model history the main window shows.
-/// JSONL persistence via fx.writeFile is a documented follow-on.
-fn recordHistory(model: *Model) void {
-    if (!model.settings.history_enabled) return;
-    const words = session.history.wordsIn(g_session.finalText());
-    model.stats.total_words += words;
+/// Update the live stats the main window shows. Only counts words that were
+/// actually inserted. JSONL persistence + populating the visible history list
+/// are documented follow-ons.
+fn recordHistory(model: *Model, outcome: contracts.InjectOutcome) void {
+    if (!model.settings.history_enabled or outcome != .injected) return;
+    model.stats.total_words += session.history.wordsIn(g_session.finalText());
 }
 
 pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
@@ -799,9 +878,15 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.key_states[idx].test_state = if (g_keys[idx].len > 0) .ok else .fail;
         },
 
-        // ---- keybinds recorder ----
-        .capture_dictation => model.capturing = .dictation,
-        .capture_paste_last => model.capturing = .paste_last,
+        // ---- keybinds recorder ---- (arm the tap to report the next chord)
+        .capture_dictation => {
+            model.capturing = .dictation;
+            g_platform.cmd(.capture_next_binding);
+        },
+        .capture_paste_last => {
+            model.capturing = .paste_last;
+            g_platform.cmd(.capture_next_binding);
+        },
         .cancel_capture => model.capturing = .none,
 
         // ---- history row actions ----
@@ -833,10 +918,10 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         // ---- tray / command-bar ----
         .show_main => model.route = .main,
         // Tray "Start dictation" toggles a session (no key held).
-        .start_dictation => if (sessionActive(model)) finishRecording(model) else beginRecording(model),
-        .copy_last => fx.writeClipboard(.{
+        .start_dictation => if (sessionActive(model)) requestFinish(model) else beginRecording(model),
+        .copy_last => if (g_last_text.len > 0) fx.writeClipboard(.{
             .key = clip_key,
-            .text = model.newestText(),
+            .text = g_last_text.slice(),
             .on_result = Effects.clipboardMsg(.clip),
         }),
         .quit_app => g_platform.cmd(.quit_app),
