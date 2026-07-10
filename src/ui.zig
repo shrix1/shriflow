@@ -30,7 +30,6 @@ pub const Picker = enum {
     none,
     cloud_engine,
     cloud_model,
-    realtime_engine,
     formatter_engine,
     formatter_model,
 };
@@ -52,12 +51,11 @@ pub fn engineName(id: EngineId) []const u8 {
         .groq => "Groq",
         .openai => "OpenAI",
         .mistral => "Mistral",
-        .elevenlabs => "ElevenLabs",
-        .deepgram => "Deepgram",
         .custom_compat => "Custom (OpenAI-compatible)",
         .whispercpp => "Whisper (local)",
         .cerebras => "Cerebras",
         .gemini => "Gemini",
+        .vercel_gateway => "Vercel AI Gateway",
     };
 }
 
@@ -76,13 +74,11 @@ pub fn engineShort(id: EngineId) []const u8 {
 // `custom_compat` is intentionally NOT offered here: Settings has no base-URL
 // field to configure it, so selecting it could only fail. It stays a valid
 // EngineId (usable once a base-URL setting lands) and keeps a key slot.
-pub const cloud_engines = [_]EngineId{ .groq, .openai, .mistral, .elevenlabs, .deepgram };
-/// Streaming engines for realtime mode.
-pub const realtime_engines = [_]EngineId{ .deepgram, .elevenlabs, .openai };
+pub const cloud_engines = [_]EngineId{ .groq, .openai, .mistral };
 /// Cleanup-LLM providers.
 pub const formatter_engines = [_]EngineId{ .groq, .cerebras, .gemini };
 /// Every provider that can hold an API key (the Keys list).
-pub const key_providers = [_]EngineId{ .groq, .deepgram, .openai, .mistral, .elevenlabs, .cerebras, .gemini, .custom_compat };
+pub const key_providers = [_]EngineId{ .groq, .openai, .mistral, .cerebras, .gemini, .vercel_gateway, .custom_compat };
 
 pub const ModelInfo = struct { id: []const u8, name: []const u8 };
 
@@ -99,21 +95,7 @@ pub fn cloudModels(id: EngineId) []const ModelInfo {
             .{ .id = "whisper-1", .name = "Whisper v1" },
         },
         .mistral => &.{.{ .id = "voxtral-mini-transcribe-2", .name = "Voxtral Mini Transcribe 2" }},
-        .elevenlabs => &.{.{ .id = "scribe_v1", .name = "Scribe v1" }},
-        .deepgram => &.{
-            .{ .id = "nova-3", .name = "Nova-3" },
-            .{ .id = "flux-general-en", .name = "Flux (end-of-turn)" },
-        },
         .custom_compat => &.{.{ .id = "custom", .name = "Custom model" }},
-        else => &.{},
-    };
-}
-
-pub fn realtimeModels(id: EngineId) []const ModelInfo {
-    return switch (id) {
-        .deepgram => &.{.{ .id = "nova-3", .name = "Nova-3" }},
-        .elevenlabs => &.{.{ .id = "scribe_v2_realtime", .name = "Scribe v2 Realtime" }},
-        .openai => &.{.{ .id = "gpt-4o-transcribe", .name = "GPT-4o Transcribe" }},
         else => &.{},
     };
 }
@@ -488,11 +470,11 @@ test "provider rows mask saved keys and mark the edited one" {
     defer arena_state.deinit();
     var states = [_]KeyState{.{}} ** key_providers.len;
     states[0] = .{ .saved = true, .last4 = contracts.Buf(4).init("a96b"), .test_state = .ok };
-    const rows = providerRows(&states, .deepgram, arena_state.allocator());
+    const rows = providerRows(&states, .openai, arena_state.allocator());
     try std.testing.expectEqual(EngineId.groq, rows[0].id);
     try std.testing.expectEqualStrings("....a96b", rows[0].masked);
     try std.testing.expect(rows[0].test_ok);
-    // deepgram is index 1 in key_providers and is the one being edited.
+    // openai is index 1 in key_providers and is the one being edited.
     try std.testing.expect(rows[1].editing);
     try std.testing.expectEqualStrings("Not set", rows[1].masked);
 }

@@ -4,12 +4,9 @@
 //!
 //! - Context is loaded once and kept WARM (guarded by a mutex; reloaded only
 //!   when the selected model id changes) so repeat dictations skip model load.
-//! - `transcribe` (batch): one-shot whisper_full over the whole utterance.
-//! - `openStream` (progressive): a Silero-style energy VAD (`local_vad.zig`)
-//!   closes chunks DURING speech; each closed chunk transcribes on the worker
-//!   thread and its text is posted as a finalized `.partial`, so at key-up only
-//!   the short tail remains — the `budget_local_batch_total_ms` path. A single
-//!   terminal `.done` carries the full concatenated transcript.
+//! - `transcribe` (batch): one-shot whisper_full over the whole utterance,
+//!   posting exactly one terminal `.done`/`.err`. Batch push-to-talk only —
+//!   realtime/streaming (and its VAD) were removed.
 //! - Greedy decode tuned for dictation; language hint honored; memory kept lean
 //!   with flash-attention + GPU (Metal). Inference always runs OFF the loop
 //!   thread and results reach the app through the `SttSink` → Bridge.
@@ -18,7 +15,6 @@
 
 const std = @import("std");
 const contracts = @import("../contracts.zig");
-const vad = @import("local_vad.zig");
 const models = @import("models.zig");
 
 const c = @cImport({
@@ -198,14 +194,8 @@ pub fn engine(gpa: std.mem.Allocator) ?contracts.SttEngine {
     }
     return .{
         .ctx = &g_engine,
-        .caps_fn = capsFn,
         .transcribe_fn = transcribeFn,
-        .open_stream_fn = openStreamFn,
     };
-}
-
-fn capsFn(_: *anyopaque) contracts.SttCaps {
-    return .{ .batch = true, .streaming = true };
 }
 
 fn engineFromCtx(ctx: *anyopaque) *WhisperEngine {
@@ -274,159 +264,6 @@ fn batchWorker(job: *BatchJob) void {
     job.sink.post(.{ .done = .{ .text = owned, .duration_ms = dur, .engine = .whispercpp } });
 }
 
-// ---------------------------------------------------------- progressive path
-
-/// Producer/consumer stream: the loop thread pushes ring-backed audio; a worker
-/// thread runs the VAD + whisper progressively and posts finalized segments,
-/// then one terminal `.done`.
-const StreamCtx = struct {
-    session: contracts.StreamSession = undefined,
-    eng: *WhisperEngine,
-    opts: SttOpts,
-    sink: SttSink,
-    gpa: std.mem.Allocator,
-
-    // Sync primitives are shared across the loop thread (push/finish/cancel)
-    // and the worker; each thread passes its OWN io (0.16 std.Io model).
-    mutex: Io.Mutex = .init,
-    cond: Io.Condition = .init,
-    /// io owned by the loop thread (created in openStreamFn); used by
-    /// push/finish/cancel to signal the worker without blocking on it.
-    loop_iot: Io.Threaded = undefined,
-    loop_io: Io = undefined,
-    /// io owned by the worker thread; set in `worker` before any feed, used by
-    /// the transcriber and the condition wait.
-    worker_io: Io = undefined,
-
-    pending: std.ArrayList(i16) = .empty,
-    finishing: bool = false,
-    cancelled: bool = false,
-
-    fn transcribe(self_ctx: *anyopaque, a: std.mem.Allocator, samples: []const i16) vad.TranscribeResult {
-        const self: *StreamCtx = @ptrCast(@alignCast(self_ctx));
-        const text = self.eng.transcribeSpan(self.worker_io, a, &self.opts, samples) catch {
-            return .{ .text = "", .ok = false };
-        };
-        return .{ .text = text orelse "", .ok = true };
-    }
-
-    fn onSegment(self_ctx: *anyopaque, seg: []const u8) void {
-        const self: *StreamCtx = @ptrCast(@alignCast(self_ctx));
-        const owned = contracts.event_alloc.dupe(u8, seg) catch return;
-        self.sink.post(.{ .partial = .{ .text = owned, .final = true } });
-    }
-
-    fn worker(self: *StreamCtx) void {
-        var iot: Io.Threaded = .init(self.gpa, .{});
-        defer iot.deinit();
-        self.worker_io = iot.io();
-        const io = self.worker_io;
-
-        var prog = vad.Progressive.init(self.gpa, .{}, .{ .ctx = self, .func = transcribe });
-        prog.on_segment = onSegment;
-        prog.on_segment_ctx = self;
-        defer prog.deinit();
-
-        var scratch: std.ArrayList(i16) = .empty;
-        defer scratch.deinit(self.gpa);
-
-        while (true) {
-            self.mutex.lockUncancelable(io);
-            while (self.pending.items.len == 0 and !self.finishing and !self.cancelled) {
-                self.cond.waitUncancelable(io, &self.mutex);
-            }
-            const cancelled = self.cancelled;
-            const finishing = self.finishing;
-            scratch.clearRetainingCapacity();
-            scratch.appendSlice(self.gpa, self.pending.items) catch {};
-            self.pending.clearRetainingCapacity();
-            self.mutex.unlock(io);
-
-            if (cancelled) {
-                self.sink.post(.{ .err = mkErr(.cancelled, "cancelled") });
-                break;
-            }
-            if (scratch.items.len > 0) prog.feed(scratch.items) catch {};
-
-            if (finishing) {
-                // Drain any last-moment pushes, then transcribe the tail.
-                self.mutex.lockUncancelable(io);
-                const more = self.pending.items.len > 0;
-                scratch.clearRetainingCapacity();
-                scratch.appendSlice(self.gpa, self.pending.items) catch {};
-                self.pending.clearRetainingCapacity();
-                self.mutex.unlock(io);
-                if (more) prog.feed(scratch.items) catch {};
-
-                const full = prog.finish() catch "";
-                const owned = contracts.event_alloc.dupe(u8, std.mem.trim(u8, full, " \t\r\n")) catch "";
-                self.sink.post(.{ .done = .{ .text = owned, .duration_ms = 0, .engine = .whispercpp } });
-                break;
-            }
-        }
-        // Free self after the terminal event (caller must not touch the session
-        // after receiving .done/.err — the contract's one-terminal-event rule).
-        self.destroy();
-    }
-
-    fn destroy(self: *StreamCtx) void {
-        const gpa = self.gpa;
-        self.pending.deinit(gpa);
-        self.loop_iot.deinit();
-        gpa.destroy(self);
-    }
-};
-
-fn openStreamFn(ctx: *anyopaque, opts: SttOpts, sink: SttSink) ?*contracts.StreamSession {
-    const eng = engineFromCtx(ctx);
-    const s = eng.gpa.create(StreamCtx) catch return null;
-    s.* = .{ .eng = eng, .opts = opts, .sink = sink, .gpa = eng.gpa };
-    s.loop_iot = .init(eng.gpa, .{});
-    s.loop_io = s.loop_iot.io();
-    s.session = .{
-        .ctx = s,
-        .push_fn = streamPush,
-        .finish_fn = streamFinish,
-        .cancel_fn = streamCancel,
-    };
-    const th = std.Thread.spawn(.{}, StreamCtx.worker, .{s}) catch {
-        s.loop_iot.deinit();
-        eng.gpa.destroy(s);
-        return null;
-    };
-    th.detach();
-    return &s.session;
-}
-
-fn streamCtx(ctx: *anyopaque) *StreamCtx {
-    return @ptrCast(@alignCast(ctx));
-}
-
-fn streamPush(ctx: *anyopaque, chunk: contracts.AudioChunk) void {
-    const s = streamCtx(ctx);
-    s.mutex.lockUncancelable(s.loop_io);
-    defer s.mutex.unlock(s.loop_io);
-    if (s.finishing or s.cancelled) return;
-    s.pending.appendSlice(s.gpa, chunk.samples) catch {};
-    s.cond.signal(s.loop_io);
-}
-
-fn streamFinish(ctx: *anyopaque) void {
-    const s = streamCtx(ctx);
-    s.mutex.lockUncancelable(s.loop_io);
-    defer s.mutex.unlock(s.loop_io);
-    s.finishing = true;
-    s.cond.signal(s.loop_io);
-}
-
-fn streamCancel(ctx: *anyopaque) void {
-    const s = streamCtx(ctx);
-    s.mutex.lockUncancelable(s.loop_io);
-    defer s.mutex.unlock(s.loop_io);
-    s.cancelled = true;
-    s.cond.signal(s.loop_io);
-}
-
 // -------------------------------------------------------------------- errors
 
 fn mkErr(kind: contracts.EngineErrorKind, detail: []const u8) EngineError {
@@ -449,7 +286,7 @@ pub const BenchResult = struct {
     model: []const u8,
     audio_ms: u32,
     transcribe_ms: u32,
-    /// Real-time factor: transcribe_ms / audio_ms (< 1.0 = faster than realtime).
+    /// Real-time factor: transcribe_ms / audio_ms (< 1.0 = faster than real time).
     pub fn rtf(self: BenchResult) f32 {
         if (self.audio_ms == 0) return 0;
         return @as(f32, @floatFromInt(self.transcribe_ms)) / @as(f32, @floatFromInt(self.audio_ms));

@@ -74,7 +74,7 @@ const engine_gpa = std.heap.smp_allocator;
 /// A fresh install has NO keys configured (the in-memory `g_keys` cache is
 /// empty), so the settings Keys list reflects that honestly — every provider
 /// shows "add a key" until the user saves one. (Was a demo seed that falsely
-/// claimed Groq/Deepgram were saved, contradicting Test.)
+/// claimed keys were already saved, contradicting Test.)
 const default_key_states = [_]ui.KeyState{.{}} ** ui.key_providers.len;
 
 pub const Msg = union(enum) {
@@ -89,11 +89,9 @@ pub const Msg = union(enum) {
     set_mode_local,
     toggle_cloud_engine,
     toggle_cloud_model,
-    toggle_realtime_engine,
     close_picker,
     pick_cloud_engine: EngineId,
     pick_cloud_model: []const u8,
-    pick_realtime_engine: EngineId,
     pick_local_model: []const u8,
     download_model: []const u8,
 
@@ -105,7 +103,6 @@ pub const Msg = union(enum) {
     toggle_formatter_enabled,
 
     // --- behavior ---
-    toggle_realtime_mode,
     toggle_launch_login,
     toggle_history,
     toggle_offline_fallback,
@@ -264,9 +261,6 @@ pub const Model = struct {
     pub fn cloudModelName(m: *const Model) []const u8 {
         return ui.modelName(ui.cloudModels(m.settings.cloud_engine), m.settings.cloud_model.slice());
     }
-    pub fn realtimeEngineName(m: *const Model) []const u8 {
-        return ui.engineName(m.settings.realtime_engine);
-    }
 
     // -------- transcription: option lists --------
     pub fn cloudEngineOptions(m: *const Model, arena: std.mem.Allocator) []const ui.EngineOption {
@@ -274,9 +268,6 @@ pub const Model = struct {
     }
     pub fn cloudModelOptions(m: *const Model, arena: std.mem.Allocator) []const ui.ModelOption {
         return ui.modelOptions(ui.cloudModels(m.settings.cloud_engine), m.settings.cloud_model.slice(), arena);
-    }
-    pub fn realtimeEngineOptions(m: *const Model, arena: std.mem.Allocator) []const ui.EngineOption {
-        return ui.engineOptions(&ui.realtime_engines, m.settings.realtime_engine, arena);
     }
     pub fn localModelChips(m: *const Model, arena: std.mem.Allocator) []const ui.LocalModelOption {
         return ui.localModelOptions(m.settings.local_model.slice(), arena);
@@ -309,9 +300,6 @@ pub const Model = struct {
     pub fn pkCloudModel(m: *const Model) bool {
         return m.open_picker == .cloud_model;
     }
-    pub fn pkRealtimeEngine(m: *const Model) bool {
-        return m.open_picker == .realtime_engine;
-    }
     pub fn pkFormatterEngine(m: *const Model) bool {
         return m.open_picker == .formatter_engine;
     }
@@ -334,9 +322,6 @@ pub const Model = struct {
     }
 
     // -------- behavior toggles (bound as `checked=`) --------
-    pub fn realtimeOn(m: *const Model) bool {
-        return m.settings.delivery_mode == .realtime;
-    }
     pub fn launchAtLogin(m: *const Model) bool {
         return m.settings.launch_at_login;
     }
@@ -413,11 +398,6 @@ fn localIndex(id: []const u8) ?usize {
 
 fn firstCloudModel(engine: EngineId) contracts.Buf(64) {
     const cat = ui.cloudModels(engine);
-    if (cat.len > 0) return contracts.Buf(64).init(cat[0].id);
-    return .{};
-}
-fn firstRealtimeModel(engine: EngineId) contracts.Buf(64) {
-    const cat = ui.realtimeModels(engine);
     if (cat.len > 0) return contracts.Buf(64).init(cat[0].id);
     return .{};
 }
@@ -567,7 +547,7 @@ fn beginRecording(model: *Model) void {
     if (sessionActive(model)) return;
     g_finish_at_ms = 0; // clear any stale grace/hide deadlines from the last session
     g_hud_hide_at_ms = 0;
-    _ = g_session.begin(model.settings, model.settings.delivery_mode, native_sdk.nowMs(), native_sdk.monotonicMs());
+    _ = g_session.begin(model.settings, native_sdk.nowMs(), native_sdk.monotonicMs());
     model.session_state = .recording;
     g_platform.cmd(.start_mic);
     g_platform.cmd(.{ .hud = .recording });
@@ -647,9 +627,6 @@ fn handleEngine(model: *Model, fx: *Effects, item: session.Stamped) void {
     }
     switch (item.ev) {
         .stt => |se| switch (se) {
-            // Batch ignores interims (realtime finals-injection is a follow-on);
-            // still free the event_alloc-owned partial text.
-            .partial => |p| contracts.event_alloc.free(p.text),
             .done => |t| {
                 onSttDone(model, t.text);
                 contracts.event_alloc.free(t.text); // event_alloc-owned — copied into session
@@ -785,7 +762,6 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         .set_mode_local => model.settings.stt_mode = .local,
         .toggle_cloud_engine => model.open_picker = if (model.open_picker == .cloud_engine) .none else .cloud_engine,
         .toggle_cloud_model => model.open_picker = if (model.open_picker == .cloud_model) .none else .cloud_model,
-        .toggle_realtime_engine => model.open_picker = if (model.open_picker == .realtime_engine) .none else .realtime_engine,
         .close_picker => model.open_picker = .none,
         .pick_cloud_engine => |e| {
             model.settings.cloud_engine = e;
@@ -794,11 +770,6 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         },
         .pick_cloud_model => |id| {
             model.settings.cloud_model = contracts.Buf(64).init(id);
-            model.open_picker = .none;
-        },
-        .pick_realtime_engine => |e| {
-            model.settings.realtime_engine = e;
-            model.settings.realtime_model = firstRealtimeModel(e);
             model.open_picker = .none;
         },
         .pick_local_model => |id| model.settings.local_model = contracts.Buf(64).init(id),
@@ -827,7 +798,6 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         .toggle_formatter_enabled => model.settings.formatter_enabled = !model.settings.formatter_enabled,
 
         // ---- behavior ----
-        .toggle_realtime_mode => model.settings.delivery_mode = if (model.settings.delivery_mode == .realtime) .batch else .realtime,
         .toggle_launch_login => model.settings.launch_at_login = !model.settings.launch_at_login,
         .toggle_history => model.settings.history_enabled = !model.settings.history_enabled,
         .toggle_offline_fallback => model.settings.offline_fallback_to_local = !model.settings.offline_fallback_to_local,

@@ -1,6 +1,6 @@
 //! WAV encoder — canonical 16 kHz mono PCM16 (RIFF/WAVE). P2a helper.
 //!
-//! Cloud batch STT providers (Groq/OpenAI/Mistral/ElevenLabs) accept `wav`, so
+//! Cloud batch STT providers (Groq/OpenAI/Mistral) accept `wav`, so
 //! we wrap the mic ring's `i16` samples in a minimal little-endian PCM WAV. The
 //! size is exact and known up front (`byteSize`), so the multipart builder sizes
 //! its sink once and streams the header + samples straight in — no second copy.

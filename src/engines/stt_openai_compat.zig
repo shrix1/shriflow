@@ -9,7 +9,7 @@
 //! `fx.fetch`'s 64 KiB request cap can't carry audio, so this runs a real
 //! `std.http.Client` (via `net_http.Transport`) on a worker thread and posts
 //! exactly one terminal `SttEvent` to the sink (contracts.zig). Batch only —
-//! these providers don't stream (`caps.streaming = false`).
+//! these providers don't stream.
 
 const std = @import("std");
 const contracts = @import("../contracts.zig");
@@ -210,14 +210,8 @@ pub fn engine(gpa: std.mem.Allocator, id: EngineId) ?SttEngine {
     _ = id;
     return .{
         .ctx = &singleton,
-        .caps_fn = capsFn,
         .transcribe_fn = transcribeFn,
-        .open_stream_fn = null,
     };
-}
-
-fn capsFn(_: *anyopaque) contracts.SttCaps {
-    return .{ .batch = true, .streaming = false };
 }
 
 fn transcribeFn(_: *anyopaque, samples: []const i16, opts: SttOpts, sink: SttSink) void {

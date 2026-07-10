@@ -14,8 +14,6 @@ const native_sdk = @import("native_sdk");
 const contracts = @import("../contracts.zig");
 const net_http = @import("net_http.zig");
 const stt_openai = @import("stt_openai_compat.zig");
-const stt_deepgram = @import("stt_deepgram.zig");
-const stt_elevenlabs = @import("stt_elevenlabs.zig");
 const format_oai = @import("format_openai_compat.zig");
 
 const SttOpts = contracts.SttOpts;
@@ -38,8 +36,6 @@ pub fn probeSttKey(scratch: std.mem.Allocator, engine: EngineId, key: []const u8
     };
     return switch (engine) {
         .groq, .openai, .mistral, .custom_compat => stt_openai.testKey(scratch, opts, transport),
-        .deepgram => stt_deepgram.testKey(scratch, opts, transport),
-        .elevenlabs => stt_elevenlabs.testKey(scratch, opts, transport),
         else => .error_other,
     };
 }
@@ -68,7 +64,6 @@ const CaptureSink = struct {
         switch (event) {
             .done => |d| self.text = d.text,
             .err => |e| self.err = e,
-            .partial => {},
         }
     }
 };
@@ -159,7 +154,7 @@ test "test-key dispatcher routes every provider" {
     // A non-empty base_url satisfies custom_compat and harmlessly overrides the
     // others' defaults (the mock answers 200 regardless of URL).
     const base = "https://api.test/v1";
-    inline for (.{ .groq, .openai, .mistral, .custom_compat, .deepgram, .elevenlabs }) |e| {
+    inline for (.{ .groq, .openai, .mistral, .custom_compat }) |e| {
         try testing.expectEqual(net_http.TestKeyOutcome.ok, probeSttKey(arena.allocator(), e, "k", base, ok.t()));
     }
     try testing.expectEqual(net_http.TestKeyOutcome.ok, probeFormatKey(arena.allocator(), .cerebras, "k", "", ok.t()));
