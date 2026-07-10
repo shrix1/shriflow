@@ -111,6 +111,13 @@ export fn shriflow_theme_metric(id: c_int) callconv(.c) f64 {
         4 => theme.card_min_height,
         5 => theme.radius_pill,
         6 => theme.radius_card,
+        7 => @as(f64, @floatFromInt(theme.wave_bars)),
+        8 => theme.wave_bar_width,
+        9 => theme.wave_min_h,
+        10 => theme.wave_max_h,
+        11 => theme.chip_diameter,
+        12 => theme.chip_pad,
+        13 => theme.wave_inner_pad,
         else => 0,
     };
 }
@@ -139,6 +146,47 @@ export fn shriflow_panel_pill_origin(
     const origin = bottomCenterOrigin(screen, pill_w, pill_h, bottom_margin);
     out_x.* = origin.x;
     out_y.* = origin.y;
+}
+
+// --------------------------------------------- wave / equalizer bar math
+// The recording pill's waveform is ~10 thick rounded bars that ripple with the
+// mic level. All three primitives are pure + unit-tested here; the shim calls
+// the `export` wrappers so the Obj-C draw path carries no geometry of its own.
+
+/// Perceptual gain for one RMS sample: speech RMS is small, so lift it with
+/// pow(rms*6, 0.7) and clamp to [0,1]. Monotonic in rms; silence → 0. The
+/// negative-input guard keeps pow (NaN on a negative base) well-behaved.
+pub fn waveGain(rms: f64) f64 {
+    const x = @max(rms, 0.0) * 6.0;
+    return std.math.clamp(std.math.pow(f64, x, 0.7), 0.0, 1.0);
+}
+
+/// Bar height for a normalized level `v` (0..1): linear from `min_h` at silence
+/// to `max_h` at full level, with `v` clamped so out-of-range input is safe.
+pub fn barHeight(v: f64, min_h: f64, max_h: f64) f64 {
+    return min_h + std.math.clamp(v, 0.0, 1.0) * (max_h - min_h);
+}
+
+/// Left-edge x of bar `i` of `n` (each `bar_w` wide) laid out centered in
+/// [left,right] with a uniform gap — symmetric about the span center, so bar i
+/// and bar n-1-i mirror. Assumes n>=1 and pitch (span/n) >= bar_w (both hold
+/// for the pill geometry), and never reads past the span.
+pub fn barX(left: f64, right: f64, n: usize, bar_w: f64, i: usize) f64 {
+    const pitch = (right - left) / @as(f64, @floatFromInt(n));
+    return left + (@as(f64, @floatFromInt(i)) + 0.5) * pitch - bar_w / 2.0;
+}
+
+export fn shriflow_wave_gain(rms: f32) callconv(.c) f32 {
+    return @floatCast(waveGain(rms));
+}
+export fn shriflow_bar_height(v: f64, min_h: f64, max_h: f64) callconv(.c) f64 {
+    return barHeight(v, min_h, max_h);
+}
+export fn shriflow_bar_x(left: f64, right: f64, n: c_int, bar_w: f64, i: c_int) callconv(.c) f64 {
+    if (n <= 0) return left;
+    const nn: usize = @intCast(n);
+    const ii: usize = if (i < 0) 0 else @intCast(i);
+    return barX(left, right, nn, bar_w, ii);
 }
 
 // ------------------------------------------------------------ shim interface
@@ -250,4 +298,42 @@ test "cardOrigin stacks above the pill on the same screen" {
     const c = cardOrigin(screen, theme.card_width, theme.card_min_height, pill.y, theme.pill_height, 12);
     try std.testing.expectEqual(@as(f64, (1440 - theme.card_width) / 2), c.x);
     try std.testing.expect(c.y > pill.y + theme.pill_height); // strictly above the pill
+}
+
+test "waveGain: silence→0, monotonic below the clamp, clamps high + negative" {
+    try std.testing.expectEqual(@as(f64, 0), waveGain(0)); // silence
+    try std.testing.expect(waveGain(0.02) < waveGain(0.05)); // monotonic (below clamp)
+    try std.testing.expect(waveGain(0.05) < waveGain(0.10));
+    try std.testing.expectEqual(@as(f64, 1), waveGain(1.0)); // loud input saturates to 1
+    try std.testing.expectEqual(@as(f64, 0), waveGain(-0.5)); // negative guarded to 0
+    const g = waveGain(0.08);
+    try std.testing.expect(g > 0 and g <= 1); // stays in range
+}
+
+test "barHeight: endpoints map to min/max, midpoint interpolates, clamps" {
+    try std.testing.expectEqual(@as(f64, 6), barHeight(0, 6, 28)); // silence → min
+    try std.testing.expectEqual(@as(f64, 28), barHeight(1, 6, 28)); // full → max
+    try std.testing.expectEqual(@as(f64, 17), barHeight(0.5, 6, 28)); // linear midpoint
+    try std.testing.expectEqual(@as(f64, 6), barHeight(-1, 6, 28)); // clamped low
+    try std.testing.expectEqual(@as(f64, 28), barHeight(2, 6, 28)); // clamped high
+}
+
+test "barX: fits the span, uniform gaps, symmetric about the center" {
+    const left: f64 = 40;
+    const right: f64 = 170;
+    const n: usize = 10;
+    const bar_w: f64 = 5;
+    const eps: f64 = 1e-9;
+    // fit: first bar starts at/after left, last bar ends at/before right
+    try std.testing.expect(barX(left, right, n, bar_w, 0) >= left - eps);
+    try std.testing.expect(barX(left, right, n, bar_w, n - 1) + bar_w <= right + eps);
+    // uniform: the gap between consecutive bars is constant
+    const g0 = barX(left, right, n, bar_w, 1) - barX(left, right, n, bar_w, 0);
+    const g1 = barX(left, right, n, bar_w, 5) - barX(left, right, n, bar_w, 4);
+    try std.testing.expect(@abs(g0 - g1) < eps);
+    // symmetric: bar i and bar n-1-i mirror about the span center
+    const center = (left + right) / 2.0;
+    const c_first = barX(left, right, n, bar_w, 0) + bar_w / 2.0;
+    const c_last = barX(left, right, n, bar_w, n - 1) + bar_w / 2.0;
+    try std.testing.expect(@abs((center - c_first) - (c_last - center)) < eps);
 }

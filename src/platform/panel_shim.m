@@ -70,9 +70,26 @@ __attribute__((weak)) void shriflow_panel_pill_origin(const double *screens, siz
     *ox = 0;
     *oy = 0;
 }
+__attribute__((weak)) float shriflow_wave_gain(float rms) {
+    (void)rms;
+    return 0;
+}
+__attribute__((weak)) double shriflow_bar_height(double v, double min_h, double max_h) {
+    (void)v;
+    (void)max_h;
+    return min_h;
+}
+__attribute__((weak)) double shriflow_bar_x(double left, double right, int n, double bar_w, int i) {
+    (void)right;
+    (void)n;
+    (void)bar_w;
+    (void)i;
+    return left;
+}
 
 // Theme metric ids (mirror panel.zig shriflow_theme_metric).
-enum { M_PILL_W = 0, M_PILL_H = 1, M_BOTTOM_MARGIN = 2, M_CARD_W = 3, M_CARD_H = 4, M_RADIUS_PILL = 5, M_RADIUS_CARD = 6 };
+enum { M_PILL_W = 0, M_PILL_H = 1, M_BOTTOM_MARGIN = 2, M_CARD_W = 3, M_CARD_H = 4, M_RADIUS_PILL = 5, M_RADIUS_CARD = 6,
+       M_WAVE_BARS = 7, M_WAVE_BAR_W = 8, M_WAVE_MIN_H = 9, M_WAVE_MAX_H = 10, M_CHIP_DIAM = 11, M_CHIP_PAD = 12, M_WAVE_INNER_PAD = 13 };
 // Theme color tokens.
 enum { C_BG = 0, C_TEXT = 1, C_MUTED = 2, C_CANCEL = 3, C_CONFIRM = 4, C_WAVE = 5, C_ERROR = 6 };
 // HUD wire states (mirror panel.zig WireState).
@@ -257,6 +274,15 @@ static void *gActionCtx;
 // Interactive rects (in view coords), recomputed each draw for hit-testing.
 static NSRect gCancelRect, gConfirmRect, gCopyRect, gDismissRect;
 
+// Active wave-bar count: theme-driven, capped by the gBars[] backing store and
+// floored at 1. The set_level / hud_tick / draw paths all read it so they agree.
+static int hud_bar_count(void) {
+    int n = (int)shriflow_theme_metric(M_WAVE_BARS);
+    if (n > 16) n = 16;
+    if (n < 1) n = 1;
+    return n;
+}
+
 static void hud_fire(int action) {
     if (gActionCb) gActionCb(gActionCtx, action);
 }
@@ -317,10 +343,11 @@ static void hud_fire(int action) {
     [fill set];
     [bg fill];
 
-    const CGFloat chip = rect.size.height - 12;
-    const CGFloat pad = 6;
-    gCancelRect = NSMakeRect(rect.origin.x + pad, rect.origin.y + 6, chip, chip);
-    gConfirmRect = NSMakeRect(NSMaxX(rect) - pad - chip, rect.origin.y + 6, chip, chip);
+    const CGFloat chip = shriflow_theme_metric(M_CHIP_DIAM);
+    const CGFloat pad = shriflow_theme_metric(M_CHIP_PAD);
+    const CGFloat chipY = rect.origin.y + (rect.size.height - chip) / 2;  // vertically centered
+    gCancelRect = NSMakeRect(rect.origin.x + pad, chipY, chip, chip);
+    gConfirmRect = NSMakeRect(NSMaxX(rect) - pad - chip, chipY, chip, chip);
     gCopyRect = NSZeroRect;
     gDismissRect = NSZeroRect;
 
@@ -333,11 +360,11 @@ static void hud_fire(int action) {
         }
         case HUD_PROCESSING: {
             [self drawCancelChip:gCancelRect];
-            [self drawSpinnerAt:NSMakePoint(NSMidX(rect), NSMidY(rect)) radius:8];
+            [self drawSpinnerAt:NSMakePoint(NSMidX(rect), NSMidY(rect)) radius:10];
             break;
         }
         case HUD_SUCCESS: {
-            [self drawCheckAt:NSMakePoint(NSMidX(rect), NSMidY(rect)) size:12 color:themeColor(C_CONFIRM)];
+            [self drawCheckAt:NSMakePoint(NSMidX(rect), NSMidY(rect)) size:12 width:2.0 color:themeColor(C_CONFIRM)];
             break;
         }
         case HUD_ERROR: {
@@ -376,26 +403,37 @@ static void hud_fire(int action) {
 }
 
 - (void)drawCancelChip:(NSRect)r {
-    [themeColor(C_CANCEL) set];
+    [themeColor(C_CANCEL) set];  // subtle gray circle
     [[NSBezierPath bezierPathWithOvalInRect:r] fill];
-    [self drawGlyph:@"✕" at:NSMakePoint(NSMidX(r), NSMidY(r)) color:themeColor(C_TEXT)];
+    [self drawText:@"✕"
+                in:NSMakeRect(NSMidX(r) - 10, NSMidY(r) - 10, 20, 20)
+             color:themeColor(C_TEXT) size:14 align:NSTextAlignmentCenter];
 }
 - (void)drawConfirmChip:(NSRect)r {
-    [themeColor(C_CONFIRM) set];
+    [themeColor(C_CONFIRM) set];  // solid white circle
     [[NSBezierPath bezierPathWithOvalInRect:r] fill];
-    [self drawCheckAt:NSMakePoint(NSMidX(r), NSMidY(r)) size:r.size.width * 0.4 color:[NSColor blackColor]];
+    [self drawCheckAt:NSMakePoint(NSMidX(r), NSMidY(r)) size:r.size.width * 0.21 width:2.5 color:[NSColor blackColor]];
 }
 
+// Thick rounded "equalizer" bars: n bars of width M_WAVE_BAR_W centered between
+// the chips with a uniform gap (barX), each rising from the idle 5×6 nub to
+// M_WAVE_MAX_H with the live level (barHeight). Fully rounded ends (cap = w/2).
 - (void)drawWaveBetween:(CGFloat)left right:(CGFloat)right mid:(CGFloat)mid {
-    const int n = 16;
-    CGFloat span = right - left - 8;
-    if (span <= 0) return;
-    CGFloat bw = span / n;
+    const int n = hud_bar_count();
+    const CGFloat innerPad = shriflow_theme_metric(M_WAVE_INNER_PAD);
+    const CGFloat barW = shriflow_theme_metric(M_WAVE_BAR_W);
+    const CGFloat minH = shriflow_theme_metric(M_WAVE_MIN_H);
+    const CGFloat maxH = shriflow_theme_metric(M_WAVE_MAX_H);
+    const CGFloat l = left + innerPad;
+    const CGFloat r = right - innerPad;
+    if (r - l <= 0) return;
+    const CGFloat cap = barW / 2;
     [themeColor(C_WAVE) set];
     for (int i = 0; i < n; i++) {
-        CGFloat h = 3 + gBars[i] * 16;
-        NSRect bar = NSMakeRect(left + 4 + i * bw, mid - h / 2, bw * 0.6, h);
-        [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:1 yRadius:1] fill];
+        CGFloat h = shriflow_bar_height(gBars[i], minH, maxH);
+        CGFloat x = shriflow_bar_x(l, r, n, barW, i);
+        NSRect bar = NSMakeRect(x, mid - h / 2, barW, h);
+        [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:cap yRadius:cap] fill];
     }
 }
 
@@ -408,12 +446,12 @@ static void hud_fire(int action) {
     [arc stroke];
 }
 
-- (void)drawCheckAt:(NSPoint)c size:(CGFloat)s color:(NSColor *)color {
+- (void)drawCheckAt:(NSPoint)c size:(CGFloat)s width:(CGFloat)lw color:(NSColor *)color {
     NSBezierPath *p = [NSBezierPath bezierPath];
     [p moveToPoint:NSMakePoint(c.x - s, c.y)];
     [p lineToPoint:NSMakePoint(c.x - s * 0.25, c.y - s * 0.7)];
     [p lineToPoint:NSMakePoint(c.x + s, c.y + s * 0.7)];
-    p.lineWidth = 2.0;
+    p.lineWidth = lw;
     p.lineCapStyle = NSLineCapStyleRound;
     p.lineJoinStyle = NSLineJoinStyleRound;
     [color set];
@@ -523,8 +561,10 @@ static void hud_stop_timer(void) {
 
 static void hud_tick(NSTimer *t) {
     (void)t;
-    // Decay the waveform toward zero so it settles when audio is quiet.
-    for (int i = 0; i < 16; i++) gBars[i] *= 0.90;
+    // The single repaint clock (~30 Hz): decay the bars toward the idle floor so
+    // the wave settles when audio is quiet, advance the spinner, repaint once.
+    int n = hud_bar_count();
+    for (int i = 0; i < n; i++) gBars[i] *= 0.86f;
     gSpinnerPhase += 0.03;
     if (gSpinnerPhase > 1) gSpinnerPhase -= 1;
     [gHudView setNeedsDisplay:YES];
@@ -536,11 +576,15 @@ void shriflow_hud_set_action_cb(void (*cb)(void *, int), void *ctx) {
 }
 
 void shriflow_hud_set_level(float rms) {
-    // Shift left, newest sample at the right (a scrolling waveform).
-    for (int i = 0; i < 15; i++) gBars[i] = gBars[i + 1];
-    float v = rms * 4.0f;  // perceptual gain; RMS is small for speech
-    if (v > 1) v = 1;
-    gBars[15] = v;
+    int n = hud_bar_count();
+    float v = shriflow_wave_gain(rms);  // perceptual gain, clamped 0..1
+    // Scroll left, newest sample at the right, over the active n bars.
+    for (int i = 0; i < n - 1; i++) gBars[i] = gBars[i + 1];
+    // Attack via a rolling max (~330 ms of history at 30 Hz): a loud sample
+    // jumps the newest bar up, quiet ones let it ease down by 0.72 — so the wave
+    // ripples with speech instead of locking step to each individual frame.
+    float prev = gBars[n - 1] * 0.72f;
+    gBars[n - 1] = (v > prev) ? v : prev;
 }
 
 void shriflow_hud_apply(int state, const char *text, size_t text_len, int hint_no_target) {
