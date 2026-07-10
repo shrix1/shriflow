@@ -1,7 +1,10 @@
-//! Dictation session state machine — TODO(P3).
-//! Wires hotkey → mic → STT → format → inject → history per PLAN.md §0 flow;
-//! batch + realtime pipelines; cancellation at every stage; offline fallback;
-//! paste-last. Pure transitions here are unit-tested without the runtime.
+//! Dictation session orchestrator (P3). Wires hotkey → mic → STT → format →
+//! inject → history per PLAN.md §0. This file holds the TESTABLE core — the
+//! cross-thread engine bus, the sinks engines post to, the per-session runtime
+//! state, and the pure decision helpers — with NO dependency on the SDK
+//! `Effects` type (which is tied to main.zig's App and would be circular). The
+//! fx-coupled wiring (boot, the poll_tick drive loop, issuing PlatformCmds and
+//! effects) lives in main.zig and calls into the pure pieces here.
 
 const std = @import("std");
 const contracts = @import("contracts.zig");
@@ -13,6 +16,231 @@ pub const settings_store = @import("store/settings.zig");
 pub const history = @import("store/history.zig");
 pub const keys = @import("store/keys.zig");
 pub const telemetry = @import("telemetry.zig");
+
+const SttEvent = contracts.SttEvent;
+const FormatEvent = contracts.FormatEvent;
+const DownloadEvent = contracts.DownloadEvent;
+
+// ------------------------------------------------------------- cross-thread
+
+/// Minimal test-and-set spinlock. Zig 0.16 moved blocking `std.Thread.Mutex`
+/// behind `std.Io`, which the engine sinks (called from worker threads) don't
+/// have — the critical sections here are a few memcpys, so a spinlock is the
+/// right primitive (same choice P1's `bus.SpinLock` makes).
+pub const SpinLock = struct {
+    flag: std.atomic.Value(bool) = .init(false),
+    pub fn lock(self: *SpinLock) void {
+        while (self.flag.swap(true, .acquire)) std.atomic.spinLoopHint();
+    }
+    pub fn unlock(self: *SpinLock) void {
+        self.flag.store(false, .release);
+    }
+};
+
+/// Worker-thread results (STT / formatter / model download) arrive here and
+/// are drained on the loop thread by the same `poll_tick` timer that drains
+/// the platform Bridge — so the app's `update` sees them as ordinary Msgs.
+pub const EngineEvent = union(enum) {
+    stt: SttEvent,
+    fmt: FormatEvent,
+    download: DownloadEvent,
+};
+
+/// Thread-safe FIFO for `EngineEvent`s. Bounded; on overflow it drops the
+/// OLDEST (counted) — engine terminals are rare and small, so overflow only
+/// happens under a partial flood, and losing an old interim never corrupts a
+/// terminal's accounting.
+pub const EngineBus = struct {
+    pub const cap = 128;
+    mutex: SpinLock = .{},
+    items: [cap]EngineEvent = undefined,
+    count: usize = 0,
+    drops: usize = 0,
+
+    pub fn post(self: *EngineBus, ev: EngineEvent) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.count == cap) {
+            std.mem.copyForwards(EngineEvent, self.items[0 .. cap - 1], self.items[1..cap]);
+            self.count -= 1;
+            self.drops += 1;
+        }
+        self.items[self.count] = ev;
+        self.count += 1;
+    }
+
+    pub fn drain(self: *EngineBus, out: []EngineEvent) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const n = @min(self.count, out.len);
+        @memcpy(out[0..n], self.items[0..n]);
+        if (n < self.count) {
+            std.mem.copyForwards(EngineEvent, self.items[0 .. self.count - n], self.items[n..self.count]);
+        }
+        self.count -= n;
+        return n;
+    }
+
+    // Erased posters matching the contract sink signatures. Engines call these
+    // from worker threads; ctx is the *EngineBus.
+    fn postStt(ctx: *anyopaque, ev: SttEvent) void {
+        const self: *EngineBus = @ptrCast(@alignCast(ctx));
+        self.post(.{ .stt = ev });
+    }
+    fn postFmt(ctx: *anyopaque, ev: FormatEvent) void {
+        const self: *EngineBus = @ptrCast(@alignCast(ctx));
+        self.post(.{ .fmt = ev });
+    }
+
+    /// A `contracts.SttSink` that forwards into this bus.
+    pub fn sttSink(self: *EngineBus) contracts.SttSink {
+        return .{ .ctx = self, .post_fn = postStt };
+    }
+    /// A `contracts.FormatSink` that forwards into this bus.
+    pub fn fmtSink(self: *EngineBus) contracts.FormatSink {
+        return .{ .ctx = self, .post_fn = postFmt };
+    }
+};
+
+// ------------------------------------------------------------- session state
+
+/// Max PTT audio held in RAM for a single batch utterance (90 s @ 16 kHz mono
+/// i16 ≈ 2.9 MB). Nobody holds push-to-talk this long; past it we stop
+/// accepting samples (the utterance finalizes with what we have).
+pub const max_batch_samples: usize = 90 * contracts.sample_rate_hz;
+const max_text = 16 * 1024;
+
+/// Per-utterance runtime, held as a singleton in main.zig (never on the stack —
+/// the audio buffer is multi-MB; tests heap-allocate it). Owns the accumulated
+/// PCM, the telemetry spans, a snapshot of settings taken at record-start (so
+/// mid-utterance settings changes don't corrupt an in-flight session), and the
+/// owned raw/clean text. `seq` guards against stale async results: each begin()
+/// bumps it, and a late STT/format callback for an older seq is discarded.
+pub const Session = struct {
+    seq: u64 = 0,
+    mode: contracts.DeliveryMode = .batch,
+    active: contracts.Settings = .{},
+    spans: contracts.SessionSpans = .{},
+    started_ms: i64 = 0,
+
+    audio: [max_batch_samples]i16 = undefined,
+    audio_len: usize = 0,
+    dropped_audio: bool = false,
+
+    raw_buf: [max_text]u8 = undefined,
+    raw_len: usize = 0,
+    clean_buf: [max_text]u8 = undefined,
+    clean_len: usize = 0,
+
+    app_bundle: contracts.Buf(128) = .{},
+    outcome: contracts.InjectOutcome = .injected,
+
+    /// Start a fresh utterance. Returns the new seq (callers stamp async work
+    /// with it and check it on the way back).
+    pub fn begin(self: *Session, settings: contracts.Settings, mode: contracts.DeliveryMode, now_ms: i64, now_mono: u64) u64 {
+        self.seq +%= 1;
+        self.mode = mode;
+        self.active = settings;
+        self.spans = .{};
+        self.started_ms = now_ms;
+        self.audio_len = 0;
+        self.dropped_audio = false;
+        self.raw_len = 0;
+        self.clean_len = 0;
+        self.outcome = .injected;
+        self.spans.get(.record).start_ms = now_mono;
+        self.spans.get(.total).start_ms = now_mono;
+        return self.seq;
+    }
+
+    /// Append mic samples during recording. Bounded; excess is dropped (flagged).
+    pub fn pushAudio(self: *Session, frame: []const i16) void {
+        const room = max_batch_samples - self.audio_len;
+        const n = @min(room, frame.len);
+        if (n < frame.len) self.dropped_audio = true;
+        @memcpy(self.audio[self.audio_len .. self.audio_len + n], frame[0..n]);
+        self.audio_len += n;
+    }
+
+    pub fn samples(self: *const Session) []const i16 {
+        return self.audio[0..self.audio_len];
+    }
+
+    pub fn setRaw(self: *Session, text: []const u8) void {
+        const n = @min(text.len, max_text);
+        @memcpy(self.raw_buf[0..n], text[0..n]);
+        self.raw_len = n;
+    }
+    pub fn raw(self: *const Session) []const u8 {
+        return self.raw_buf[0..self.raw_len];
+    }
+    pub fn setClean(self: *Session, text: []const u8) void {
+        const n = @min(text.len, max_text);
+        @memcpy(self.clean_buf[0..n], text[0..n]);
+        self.clean_len = n;
+    }
+    /// The text to inject: the cleaned version if the formatter produced one,
+    /// else the raw transcript.
+    pub fn finalText(self: *const Session) []const u8 {
+        return if (self.clean_len > 0) self.clean_buf[0..self.clean_len] else self.raw_buf[0..self.raw_len];
+    }
+
+    pub fn durationMs(self: *const Session) u32 {
+        return @intCast(self.audio_len * 1000 / contracts.sample_rate_hz);
+    }
+};
+
+// ------------------------------------------------------------- pure decisions
+
+/// STT options for the active engine, with the resolved API key. Pure — the
+/// key is looked up by the caller (main.zig, from the key cache/Keychain).
+pub fn sttOptsFor(s: *const Session, api_key: []const u8) contracts.SttOpts {
+    const cloud = s.active.stt_mode == .cloud;
+    return .{
+        .engine = if (cloud) s.active.cloud_engine else .whispercpp,
+        .model = if (cloud) s.active.cloud_model else s.active.local_model,
+        .language = s.active.language,
+        .api_key = contracts.Buf(256).init(api_key),
+    };
+}
+
+/// Which engine id the active session transcribes with.
+pub fn sttEngineId(s: *const Session) contracts.EngineId {
+    return if (s.active.stt_mode == .cloud) s.active.cloud_engine else .whispercpp;
+}
+
+/// Whether to run the formatter on this transcript (off in settings, or too
+/// short → skip and inject raw).
+pub fn shouldFormat(s: *const Session, transcript: []const u8) bool {
+    if (!s.active.formatter_enabled) return false;
+    if (format.shouldSkip(transcript)) return false;
+    return true;
+}
+
+/// Map an injection outcome to the next session state.
+pub fn afterInject(outcome: contracts.InjectOutcome) contracts.SessionState {
+    return switch (outcome) {
+        .injected => .idle,
+        .no_target, .secure_field => .card,
+        .failed => .err,
+    };
+}
+
+/// The HUD state to show for an injection outcome.
+pub fn hudAfterInject(outcome: contracts.InjectOutcome) contracts.HudState {
+    return switch (outcome) {
+        .injected => .success,
+        .no_target => .{ .card = .{ .hint_no_target = true } },
+        .secure_field => .{ .card = .{ .hint_no_target = false } },
+        .failed => .{ .err = contracts.Buf(160).init("Couldn't insert text") },
+    };
+}
+
+/// Should we retry locally after a cloud STT error? (cloud engine failed, a
+/// local model is the configured fallback, and the user enabled it.)
+pub fn shouldFallbackLocal(s: *const Session) bool {
+    return s.active.stt_mode == .cloud and s.active.offline_fallback_to_local;
+}
 
 /// Pure transition table (P3 completes). Illegal transitions return null —
 /// callers treat null as "ignore the event", never a crash.
@@ -102,4 +330,98 @@ test "cancel is legal at every active stage" {
     inline for (.{ .recording, .transcribing, .formatting }) |st| {
         try std.testing.expectEqual(contracts.SessionState.idle, transition(st, .cancel).?);
     }
+}
+
+test "engine bus fifo + sink forwarding" {
+    var b = EngineBus{};
+    b.sttSink().post(.{ .done = .{ .text = "hi", .duration_ms = 10, .engine = .groq } });
+    b.fmtSink().post(.fallback_raw);
+    var out: [8]EngineEvent = undefined;
+    try std.testing.expectEqual(@as(usize, 2), b.drain(&out));
+    try std.testing.expectEqual(EngineEvent.stt, std.meta.activeTag(out[0]));
+    try std.testing.expectEqualStrings("hi", out[0].stt.done.text);
+    try std.testing.expectEqual(EngineEvent.fmt, std.meta.activeTag(out[1]));
+    try std.testing.expectEqual(@as(usize, 0), b.drain(&out));
+}
+
+test "engine bus overflow drops oldest, keeps accounting" {
+    var b = EngineBus{};
+    for (0..EngineBus.cap + 10) |_| b.post(.{ .fmt = .fallback_raw });
+    try std.testing.expectEqual(@as(usize, 10), b.drops);
+    var out: [EngineBus.cap]EngineEvent = undefined;
+    try std.testing.expectEqual(EngineBus.cap, b.drain(&out));
+}
+
+test "engine bus concurrent post/drain never corrupts" {
+    var b: *EngineBus = try std.testing.allocator.create(EngineBus);
+    defer std.testing.allocator.destroy(b);
+    b.* = .{};
+    const Producer = struct {
+        fn run(bus: *EngineBus) void {
+            for (0..2000) |_| bus.post(.{ .fmt = .fallback_raw });
+        }
+    };
+    var drained: usize = 0;
+    const t1 = try std.Thread.spawn(.{}, Producer.run, .{b});
+    const t2 = try std.Thread.spawn(.{}, Producer.run, .{b});
+    var out: [64]EngineEvent = undefined;
+    for (0..3000) |_| drained += b.drain(&out);
+    t1.join();
+    t2.join();
+    while (true) {
+        const n = b.drain(&out);
+        if (n == 0) break;
+        drained += n;
+    }
+    try std.testing.expectEqual(@as(usize, 4000), drained + b.drops);
+    try std.testing.expectEqual(@as(usize, 0), b.count);
+}
+
+test "session accumulates audio, snapshots settings, guards seq" {
+    var s: *Session = try std.testing.allocator.create(Session);
+    defer std.testing.allocator.destroy(s);
+    s.* = .{};
+
+    var settings = contracts.Settings{};
+    settings.cloud_engine = .groq;
+    const seq1 = s.begin(settings, .batch, 1_700_000_000_000, 1000);
+    try std.testing.expectEqual(@as(u64, 1), seq1);
+
+    const frame = [_]i16{ 1, 2, 3, 4, 5 };
+    s.pushAudio(&frame);
+    s.pushAudio(&frame);
+    try std.testing.expectEqual(@as(usize, 10), s.samples().len);
+
+    // A new utterance bumps seq and resets — a stale seq1 result is ignorable.
+    const seq2 = s.begin(settings, .batch, 1_700_000_000_100, 2000);
+    try std.testing.expectEqual(@as(u64, 2), seq2);
+    try std.testing.expectEqual(@as(usize, 0), s.samples().len);
+}
+
+test "session final text prefers clean over raw" {
+    var s: *Session = try std.testing.allocator.create(Session);
+    defer std.testing.allocator.destroy(s);
+    s.* = .{};
+    s.setRaw("helo wrld");
+    try std.testing.expectEqualStrings("helo wrld", s.finalText());
+    s.setClean("Hello world.");
+    try std.testing.expectEqualStrings("Hello world.", s.finalText());
+}
+
+test "pure decisions" {
+    var s: Session = undefined;
+    s.active = .{};
+    s.active.stt_mode = .cloud;
+    s.active.cloud_engine = .groq;
+    s.active.formatter_enabled = true;
+    try std.testing.expectEqual(contracts.EngineId.groq, sttEngineId(&s));
+    try std.testing.expect(shouldFormat(&s, "please clean up this sentence"));
+    try std.testing.expect(!shouldFormat(&s, "hi there")); // ≤3 words → skip
+    s.active.formatter_enabled = false;
+    try std.testing.expect(!shouldFormat(&s, "please clean up this sentence"));
+
+    try std.testing.expectEqual(contracts.SessionState.idle, afterInject(.injected));
+    try std.testing.expectEqual(contracts.SessionState.card, afterInject(.no_target));
+    try std.testing.expectEqual(contracts.SessionState.err, afterInject(.failed));
+    try std.testing.expectEqual(contracts.HudState.success, std.meta.activeTag(hudAfterInject(.injected)));
 }
