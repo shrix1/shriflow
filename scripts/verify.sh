@@ -36,8 +36,10 @@ if [[ "${1:-}" != "--no-gui" ]]; then
     app_pid=$!
     sleep 3  # let the app bring up its automation server before we poll it
     # Assert the main view rendered with no dispatch errors.
+    # A fresh install boots into onboarding (onboarding_done defaults false);
+    # assert the onboarding heading, which is the real default-boot surface.
     if native automate wait >/dev/null 2>&1 \
-       && native automate assert 'Welcome back' --timeout-ms 15000 >/dev/null 2>&1 \
+       && native automate assert 'Welcome to Shriflow' --timeout-ms 15000 >/dev/null 2>&1 \
        && native automate assert --absent 'error event=' >/dev/null 2>&1; then
       printf '   \033[32mok\033[0m: automation smoke\n'
     else
