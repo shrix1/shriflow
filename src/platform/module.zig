@@ -25,6 +25,8 @@ pub const inject = @import("inject.zig");
 pub const mic = @import("mic.zig");
 pub const permissions = @import("permissions.zig");
 pub const panel = @import("panel.zig");
+/// Dev-only debug harness (exercises every PlatformCmd); see harness.zig.
+pub const harness = @import("harness.zig");
 
 extern fn shriflow_shim_version() c_int;
 extern fn shriflow_dispatch_async_main(f: *const fn (ctx: ?*anyopaque) callconv(.c) void, ctx: ?*anyopaque) void;
@@ -264,6 +266,7 @@ test {
     _ = permissions;
     _ = panel;
     _ = bus;
+    _ = harness;
     _ = @import("mac.zig");
 }
 
