@@ -15,6 +15,14 @@ pub const default_base_urls = std.StaticStringMap([]const u8).initComptime(.{
     .{ "openai", "https://api.openai.com/v1" },
 });
 
+/// Registry entry point (P2a implements) — one instance serves all
+/// OpenAI-compatible chat providers; the concrete one comes from FormatCtx.
+pub fn formatter(gpa: std.mem.Allocator, id: contracts.EngineId) ?contracts.Formatter {
+    _ = gpa;
+    _ = id; // TODO(P2a)
+    return null;
+}
+
 test {
     std.testing.refAllDecls(@This());
     _ = contracts;

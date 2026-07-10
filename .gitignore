@@ -6,3 +6,6 @@ zig-out/
 # real API keys for latency fixtures
 .env
 .env.*
+
+# agent worktrees (harness-managed)
+.claude/worktrees/

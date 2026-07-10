@@ -14,6 +14,14 @@ pub const default_base_urls = std.StaticStringMap([]const u8).initComptime(.{
     .{ "mistral", "https://api.mistral.ai/v1" },
 });
 
+/// Registry entry point (P2a implements). One instance serves groq/openai/
+/// mistral/custom — the concrete provider comes from SttOpts each call.
+pub fn engine(gpa: std.mem.Allocator, id: contracts.EngineId) ?contracts.SttEngine {
+    _ = gpa;
+    _ = id; // TODO(P2a)
+    return null;
+}
+
 /// TODO(P2a): wav header writer + body assembly.
 pub fn wavByteSize(sample_count: usize) usize {
     return 44 + sample_count * 2;

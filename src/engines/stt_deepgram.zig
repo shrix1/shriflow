@@ -10,6 +10,12 @@ const contracts = @import("../contracts.zig");
 
 pub const streaming_url = "wss://api.deepgram.com/v1/listen";
 
+/// Registry entry point (P2a implements) — batch + streaming (caps.streaming = true).
+pub fn engine(gpa: std.mem.Allocator) ?contracts.SttEngine {
+    _ = gpa; // TODO(P2a)
+    return null;
+}
+
 test {
     std.testing.refAllDecls(@This());
     _ = contracts;

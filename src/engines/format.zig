@@ -8,6 +8,15 @@ const contracts = @import("../contracts.zig");
 
 pub const openai_compat = @import("format_openai_compat.zig");
 
+/// Returns the formatter for `id` (all providers are OpenAI-compatible chat).
+/// null only for ids that can't format (STT-only engines). P2a implements.
+pub fn formatterFor(gpa: std.mem.Allocator, id: contracts.EngineId) ?contracts.Formatter {
+    return switch (id) {
+        .groq, .cerebras, .gemini, .openai, .mistral, .custom_compat => openai_compat.formatter(gpa, id),
+        .elevenlabs, .deepgram, .whispercpp => null,
+    };
+}
+
 pub fn wordCount(text: []const u8) usize {
     var it = std.mem.tokenizeAny(u8, text, " \t\n\r");
     var n: usize = 0;
