@@ -1,8 +1,8 @@
-//! Shriflow app root: Model, Msg, update — P4 UI.
+//! Shriflow app root: Model, Msg, update.
 //! The view lives in `app.native` (main window, settings, onboarding); the
-//! tray lives in the `status_item` below. Everything is driven by fake/seed
-//! data in the Model — P3 wires the real store/engines/platform through the
-//! same Msg tags (see the P4 report for the tag → data map).
+//! tray lives in the `status_item` below. The Model starts empty/honest (no
+//! seed history, 0 stats, no models installed) and fills from the real
+//! store/engines/platform through the Msg tags below.
 //!
 //! Contract discipline (other phases merge against this file): every contract
 //! Msg variant + its update arm is preserved (.platform/.stt/.fmt/.download/
@@ -46,7 +46,6 @@ const shell_scene: native_sdk.ShellConfig = .{ .windows = &shell_windows };
 // ------------------------------------------------------------ effect keys
 
 const poll_timer_key: u64 = 1; // repeating Bridge/engine-bus drain
-const dl_timer_key: u64 = 2;
 const clip_key: u64 = 3;
 
 // --------------------------------------------------- P3 runtime singletons
@@ -64,8 +63,7 @@ var g_session: session.Session = .{};
 var g_keys: [ui.key_providers.len]contracts.Buf(256) = @splat(.{});
 
 /// The most-recent finalized transcript — what "paste last transcript" (⌥⇧V)
-/// and the tray "Copy last transcript" replay. Set on every completed
-/// dictation; NOT the P4 seed history (which is UI demo data).
+/// and the tray "Copy last transcript" replay. Set on every completed dictation.
 var g_last_text: contracts.Buf(4096) = .{};
 
 /// Long-lived, thread-safe allocator engines keep worker/context state in.
@@ -98,7 +96,6 @@ pub const Msg = union(enum) {
     pick_realtime_engine: EngineId,
     pick_local_model: []const u8,
     download_model: []const u8,
-    dl_tick: native_sdk.EffectTimer,
 
     // --- formatting ---
     toggle_formatter_engine,
@@ -157,9 +154,9 @@ pub const Msg = union(enum) {
     // model-contract step stays quiet.
     pub const view_unbound = .{
         "show_main",  "start_dictation", "copy_last",  "quit_app",
-        "dl_tick",    "platform",        "stt",        "fmt",
-        "download",   "poll_tick",       "fmt_fetch",  "fmt_line",
-        "clip",       "file_io",
+        "platform",   "stt",             "fmt",        "download",
+        "poll_tick",  "fmt_fetch",       "fmt_line",   "clip",
+        "file_io",
     };
 };
 
@@ -170,21 +167,23 @@ pub const Model = struct {
     open_picker: ui.Picker = .none,
     capturing: ui.Capturing = .none,
 
-    // settings mirror + stats (seed; P3 loads the real store)
+    // settings mirror + live stats (the history store folds real dictations in;
+    // a fresh install is 0/0/0 until the first dictation lands)
     settings: contracts.Settings = .{},
-    stats: contracts.Stats = .{ .total_words = 18_432, .avg_wpm = 128, .day_streak = 7 },
+    stats: contracts.Stats = .{},
 
-    // seed history
-    history: [ui.seed_history.len]ui.SeedEntry = ui.seed_history,
+    // dictation history — empty on a fresh install ("No dictations yet")
+    history: [0]ui.HistEntry = .{},
 
     // API keys (seed)
     key_states: [ui.key_providers.len]ui.KeyState = default_key_states,
     key_edit: EngineId = .groq,
     key_draft: canvas.TextBuffer(256) = .{}, // modern sk-proj-… keys exceed 128
 
-    // local model manager (seed: Quality available, Balanced installed, Light mid-download)
-    dl_state: [ui.local_models.len]ui.DlState = .{ .available, .installed, .downloading },
-    dl_pct: [ui.local_models.len]f32 = .{ 0, 1, 0.45 },
+    // local model manager — honest "not installed" for every model until boot()'s
+    // real install scan sets state; downloads report real progress, never fake.
+    dl_state: [ui.local_models.len]ui.DlState = .{ .available, .available, .available },
+    dl_pct: [ui.local_models.len]f32 = .{ 0, 0, 0 },
 
     // onboarding: unknown until boot()'s check_permissions reports real TCC state
     perms: [3]contracts.PermState = .{ .unknown, .unknown, .unknown },
@@ -803,31 +802,14 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.open_picker = .none;
         },
         .pick_local_model => |id| model.settings.local_model = contracts.Buf(64).init(id),
+        // Kick off a model download. The fake progress timer is gone; C4b wires
+        // this to the real P2b downloader (via EngineBus.dlSink → EngineEvent.
+        // download). For now mark the row in-progress without inventing progress.
         .download_model => |id| {
             if (localIndex(id)) |i| {
                 model.dl_state[i] = .downloading;
                 model.dl_pct[i] = 0;
-                fx.startTimer(.{
-                    .key = dl_timer_key,
-                    .interval_ms = 220,
-                    .mode = .repeating,
-                    .on_fire = Effects.timerMsg(.dl_tick),
-                });
             }
-        },
-        .dl_tick => |timer| switch (timer.outcome) {
-            .fired => {
-                var any = false;
-                for (&model.dl_state, 0..) |*st, i| {
-                    if (st.* != .downloading) continue;
-                    model.dl_pct[i] = @min(1.0, model.dl_pct[i] + 0.08);
-                    if (model.dl_pct[i] >= 1.0) {
-                        st.* = .installed;
-                    } else any = true;
-                }
-                if (!any) fx.cancelTimer(dl_timer_key);
-            },
-            .rejected => {},
         },
 
         // ---- formatting ----

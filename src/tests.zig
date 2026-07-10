@@ -79,7 +79,7 @@ fn dispatch(model: *Model, msg: Msg) void {
 
 // -------------------------------------------------------------------- main
 
-test "main window renders the greeting, stat rail, and history" {
+test "main window renders the greeting, zeroed stats, and the empty-history state" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -89,10 +89,12 @@ test "main window renders the greeting, stat rail, and history" {
 
     const tree = try buildTree(arena, &model);
     _ = try expectByText(tree.root, .text, "Welcome back, Shri");
-    _ = try expectByText(tree.root, .text, "18,432"); // thousands(total_words)
+    // A fresh install is honestly 0/0/0 — thousands(total_words) is "0".
+    _ = try expectByText(tree.root, .text, "0");
     _ = try expectByText(tree.root, .text, "total words");
-    _ = try expectByText(tree.root, .text, "Today"); // day-group header
-    try testing.expect(anyText(tree.root, "Let's ship the cream theme today and wire up the stat rail."));
+    // No dictations yet → the empty state, never seed rows.
+    _ = try expectByText(tree.root, .text, "No dictations yet");
+    try testing.expect(!anyText(tree.root, "Let's ship the cream theme today and wire up the stat rail."));
 }
 
 test "the gear opens settings" {
@@ -109,21 +111,26 @@ test "the gear opens settings" {
     try testing.expectEqual(ui.Route.settings, model.route);
 }
 
-test "deleting a history row drops it from the next render" {
+test "a fresh install has no installed models and Download starts honestly" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var model = main.initialModel();
-    model.route = .main;
+    model.route = .settings;
+    model.settings_section = .transcription;
+    model.settings.stt_mode = .local;
 
-    var tree = try buildTree(arena, &model);
-    const del = try expectByLabel(tree.root, .button, "Delete transcript");
-    dispatch(&model, tree.msgForPointer(del.id, .up).?);
+    const tree = try buildTree(arena, &model);
+    // Nothing is installed on a fresh install — no false "Installed" chip.
+    try testing.expect(!anyText(tree.root, "Installed"));
+    const dl = try expectByText(tree.root, .button, "Download");
+    dispatch(&model, tree.msgForPointer(dl.id, .up).?);
 
-    // The first entry (id 1) is deleted; its text no longer renders.
-    tree = try buildTree(arena, &model);
-    try testing.expect(!anyText(tree.root, "Let's ship the cream theme today and wire up the stat rail."));
+    // The row is honestly "downloading" now — it never flips straight to
+    // installed, and no fake-progress timer exists to advance it anymore.
+    try testing.expect(model.dl_state[0] == .downloading);
+    try testing.expectEqual(@as(f32, 0), model.dl_pct[0]);
 }
 
 // ---------------------------------------------------------------- settings

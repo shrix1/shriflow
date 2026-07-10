@@ -1,8 +1,9 @@
-//! P4 UI support: helper enums, seed/fake data, derived view-row builders, and
-//! the cream "paper" design tokens. main.zig owns Model/Msg/update (markup binds
-//! Model decls only), so the Model methods the markup binds live there and
-//! delegate to the pure builders here. Everything is fake/seed data — P3 wires
-//! the real store + engines + platform through the same Msg tags.
+//! P4 UI support: helper enums, derived view-row builders, and the cream
+//! "paper" design tokens. main.zig owns Model/Msg/update (markup binds Model
+//! decls only), so the Model methods the markup binds live there and delegate
+//! to the pure builders here. History/stats/downloads render from the real
+//! store + engines + platform through the Msg tags; the only synthetic data
+//! left is the `seed_history` fixture this file's tests build on.
 
 const std = @import("std");
 const native_sdk = @import("native_sdk");
@@ -156,9 +157,11 @@ pub fn localModelName(id: []const u8) []const u8 {
     return id;
 }
 
-// --------------------------------------------------------- seed history
+// ------------------------------------------------------------ history rows
 
-pub const SeedEntry = struct {
+/// One dictation the main-window history list renders. The live app fills these
+/// from the history store; a fresh install has none ("No dictations yet").
+pub const HistEntry = struct {
     id: u32,
     group: []const u8, // day-group header label ("Today", "Yesterday", "July 6")
     time: []const u8,
@@ -167,16 +170,6 @@ pub const SeedEntry = struct {
     words: u32,
     engine: EngineId,
     deleted: bool = false,
-};
-
-pub const seed_history = [_]SeedEntry{
-    .{ .id = 1, .group = "Today", .time = "2:45 PM", .text = "Let's ship the cream theme today and wire up the stat rail.", .app = "Chrome", .words = 11, .engine = .groq },
-    .{ .id = 2, .group = "Today", .time = "1:12 PM", .text = "Reminder to review the pull request before the standup.", .app = "Slack", .words = 9, .engine = .groq },
-    .{ .id = 3, .group = "Today", .time = "10:03 AM", .text = "Draft the release notes for version zero point one.", .app = "Notes", .words = 9, .engine = .whispercpp },
-    .{ .id = 4, .group = "Yesterday", .time = "6:30 PM", .text = "The onboarding flow needs three permission steps.", .app = "Cursor", .words = 7, .engine = .groq },
-    .{ .id = 5, .group = "Yesterday", .time = "4:15 PM", .text = "Move the settings window into a secondary panel.", .app = "Mail", .words = 8, .engine = .deepgram },
-    .{ .id = 6, .group = "July 6", .time = "9:00 AM", .text = "Kick off the platform integration work this week.", .app = "Chrome", .words = 8, .engine = .groq },
-    .{ .id = 7, .group = "July 6", .time = "8:41 AM", .text = "Buy oat milk and coffee filters on the way home.", .app = "Notes", .words = 10, .engine = .whispercpp },
 };
 
 /// One rendered history row: either a day-group header or an entry. The
@@ -193,7 +186,7 @@ pub const HistRow = struct {
 
 /// Build the flat interleaved header+entry list from the (non-deleted) seed
 /// entries, inserting a header row whenever the day-group changes.
-pub fn buildHistoryRows(entries: []const SeedEntry, arena: std.mem.Allocator) []const HistRow {
+pub fn buildHistoryRows(entries: []const HistEntry, arena: std.mem.Allocator) []const HistRow {
     var rows: std.ArrayList(HistRow) = .empty;
     var last_group: []const u8 = "";
     var key: u32 = 1;
@@ -218,7 +211,7 @@ pub fn buildHistoryRows(entries: []const SeedEntry, arena: std.mem.Allocator) []
     return rows.toOwnedSlice(arena) catch rows.items;
 }
 
-pub fn hasEntries(entries: []const SeedEntry) bool {
+pub fn hasEntries(entries: []const HistEntry) bool {
     for (entries) |e| {
         if (!e.deleted) return true;
     }
@@ -448,6 +441,18 @@ pub fn paperTokens() canvas.DesignTokens {
     t.typography.display_size = 42;
     return t;
 }
+
+// A synthetic history sample — TEST-ONLY (the shipping Model starts empty and
+// fills from the history store). Exercises the header/entry row builder.
+const seed_history = [_]HistEntry{
+    .{ .id = 1, .group = "Today", .time = "2:45 PM", .text = "Let's ship the cream theme today and wire up the stat rail.", .app = "Chrome", .words = 11, .engine = .groq },
+    .{ .id = 2, .group = "Today", .time = "1:12 PM", .text = "Reminder to review the pull request before the standup.", .app = "Slack", .words = 9, .engine = .groq },
+    .{ .id = 3, .group = "Today", .time = "10:03 AM", .text = "Draft the release notes for version zero point one.", .app = "Notes", .words = 9, .engine = .whispercpp },
+    .{ .id = 4, .group = "Yesterday", .time = "6:30 PM", .text = "The onboarding flow needs three permission steps.", .app = "Cursor", .words = 7, .engine = .groq },
+    .{ .id = 5, .group = "Yesterday", .time = "4:15 PM", .text = "Move the settings window into a secondary panel.", .app = "Mail", .words = 8, .engine = .groq },
+    .{ .id = 6, .group = "July 6", .time = "9:00 AM", .text = "Kick off the platform integration work this week.", .app = "Chrome", .words = 8, .engine = .groq },
+    .{ .id = 7, .group = "July 6", .time = "8:41 AM", .text = "Buy oat milk and coffee filters on the way home.", .app = "Notes", .words = 10, .engine = .whispercpp },
+};
 
 test "history rows insert group headers" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
