@@ -32,8 +32,15 @@ test {
     _ = models;
 }
 
-test "registry dispatches without crashing (stubs return null)" {
-    try std.testing.expectEqual(@as(?contracts.SttEngine, null), engineFor(std.testing.allocator, .groq));
+// NOTE (P2a): this stub-era test asserted every engine returned null. Landing
+// the cloud engines necessarily makes `engineFor(.groq)` non-null, so the
+// assertion is updated to reality. The DISPATCH logic above is untouched (the
+// freeze that keeps P2a/P2b file ownership disjoint). whispercpp stays P2b's.
+test "registry dispatches to constructors" {
+    // P2a cloud STT is live (allocation-free singleton — no leak here).
+    try std.testing.expect(engineFor(std.testing.allocator, .groq) != null);
+    // whispercpp is P2b (local); null until that phase links whisper.cpp.
     try std.testing.expectEqual(@as(?contracts.SttEngine, null), engineFor(std.testing.allocator, .whispercpp));
+    // Formatter-only providers never resolve as STT engines.
     try std.testing.expectEqual(@as(?contracts.SttEngine, null), engineFor(std.testing.allocator, .cerebras));
 }
