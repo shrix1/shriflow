@@ -962,12 +962,14 @@ fn handlePlatform(model: *Model, fx: *Effects, ev: contracts.PlatformEvent) void
         .panel => |a| switch (a) {
             .cancel_pressed => cancelSession(model),
             .confirm_pressed => requestFinish(model),
-            .copy_pressed => {}, // the shim copies the card text from the clipboard itself
-            .card_dismissed => {
+            // Copy = "I'm done with this card" (the transcript was written to
+            // the clipboard BEFORE the card showed) — dismiss it, same as ✕.
+            // The shim fades the panel out on the hide.
+            .copy_pressed, .card_dismissed => {
                 // Dismiss returns both the fallback card and a lingering error
                 // state to idle (an .err otherwise sticks with no dismiss path)
-                // AND orders the panel out — the ✕ must actually close it, and
-                // nothing else re-derives the HUD from state, so hide explicitly.
+                // AND orders the panel out — nothing else re-derives the HUD
+                // from state, so hide explicitly.
                 if (model.session_state == .card or model.session_state == .err) {
                     model.session_state = .idle;
                     g_hud_hide_at_ms = 0; // cancel any pending deferred hide
@@ -1013,6 +1015,16 @@ fn finalizeRecording(model: *Model) void {
         g_platform.cmd(.{ .hud = .hidden });
         return;
     }
+    // Silence gate: Whisper hallucinates stock phrases on near-silent clips —
+    // never upload one. A human message beats fake text pasted at the caret.
+    if (session.isNearSilent(g_session.samples())) {
+        failSession(model, "Didn't catch any speech — try again");
+        return;
+    }
+    // Quiet mics upload quiet — normalize toward full-scale before encoding
+    // (in place; the local fallback path reuses and benefits from it too).
+    const gain = session.normalizePeak(g_session.samplesMut());
+    if (gain > 1.0) std.log.info("normalized quiet clip: gain {d:.1}x", .{gain});
     model.session_state = .transcribing;
     g_platform.cmd(.{ .hud = .processing });
     kickoffTranscribe(model);
@@ -1053,7 +1065,7 @@ fn kickoffTranscribe(model: *Model) void {
         return;
     };
     const key = g_keys[ui.providerIndex(eid)].slice();
-    const opts = session.sttOptsFor(&g_session, key);
+    const opts = session.sttOptsFor(&g_session, key, g_last_text.slice());
     g_session.spans.get(.stt).start_ms = native_sdk.monotonicMs();
     // The engine copies the samples internally and posts exactly one terminal
     // SttEvent to the bus from a worker thread, stamped with this session's seq

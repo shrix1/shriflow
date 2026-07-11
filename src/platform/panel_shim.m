@@ -32,6 +32,7 @@
 #pragma clang diagnostic ignored "-Wnullability"
 
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <AudioUnit/AudioUnit.h>
@@ -86,6 +87,10 @@ __attribute__((weak)) double shriflow_bar_x(double left, double right, int n, do
     (void)bar_w;
     (void)i;
     return left;
+}
+__attribute__((weak)) double shriflow_bar_level(const float *levels, int n, int i) {
+    if (levels == NULL || i < 0 || i >= n) return 0;
+    return levels[i];
 }
 __attribute__((weak)) int shriflow_panel_pick_screen(const double *screens, size_t n, double cx, double cy) {
     (void)screens;
@@ -387,6 +392,9 @@ static void *gActionCtx;
 // Placement) and the mode resolved from it per show (0 bottom, 1 notch).
 static int gPlacement = 0;
 static int gHudMode = 0;
+// Fade-out generation: a show (or newer hide) invalidates an in-flight fade
+// so its completion never orders out a panel that came back to life.
+static int gHudHideGen = 0;
 // Notch layout rects (view-local, from shriflow_panel_notch_layout).
 static NSRect gNotchShape, gNotchWing, gNotchDropdown;
 
@@ -649,7 +657,9 @@ static void hud_fire(int action) {
     const CGFloat cap = barW / 2;
     [themeColor(C_WAVE) set];
     for (int i = 0; i < n; i++) {
-        CGFloat h = shriflow_bar_height(gBars[i], minH, maxH);
+        // Neighbor-smoothed level (1-2-1 kernel in panel.zig): dense thin
+        // bars + smoothing = one organic Wispr-style wave, not an equalizer.
+        CGFloat h = shriflow_bar_height(shriflow_bar_level(gBars, n, i), minH, maxH);
         CGFloat x = shriflow_bar_x(l, r, n, barW, i);
         NSRect bar = NSMakeRect(x, mid - h / 2, barW, h);
         [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:cap yRadius:cap] fill];
@@ -912,10 +922,25 @@ void shriflow_hud_apply(int state, const char *text, size_t text_len, int hint_n
 
     if (state == HUD_HIDDEN) {
         hud_stop_timer();
-        [gHudPanel orderOut:nil];
+        // Fade out (~180 ms) instead of vanishing — Copy/✕ dismissals and
+        // auto-hides all leave gracefully through this one seam. A new show
+        // arriving mid-fade bumps the generation and restores alpha, so the
+        // stale completion must not order the LIVE panel out.
+        const int gen = ++gHudHideGen;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.18;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+            gHudPanel.animator.alphaValue = 0.0;
+        } completionHandler:^{
+            if (gen != gHudHideGen) return; // superseded by a newer show/hide
+            [gHudPanel orderOut:nil];
+            gHudPanel.alphaValue = 1.0; // ready for the next show
+        }];
         return;
     }
 
+    ++gHudHideGen; // cancel any in-flight fade-out — this panel is live again
+    gHudPanel.alphaValue = 1.0;
     hud_position();
     // orderFrontRegardless keeps us non-activating: show without becoming key.
     [gHudPanel orderFrontRegardless];

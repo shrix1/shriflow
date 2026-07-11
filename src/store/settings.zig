@@ -197,7 +197,8 @@ test "defaults match plan" {
     try std.testing.expectEqual(contracts.EngineId.vercel_gateway, s.formatter_engine);
     try std.testing.expectEqualStrings("openai/gpt-oss-20b", s.formatter_model.slice());
     try std.testing.expectEqual(contracts.BindingKind.fn_key, s.dictation_binding.kind);
-    try std.testing.expectEqualStrings("whisper-large-v3-turbo", s.cloud_model.slice());
+    // Accuracy-first default (Groq's table: 10.3% vs turbo's 12% WER).
+    try std.testing.expectEqualStrings("whisper-large-v3", s.cloud_model.slice());
 }
 
 test "roundtrip preserves every field" {

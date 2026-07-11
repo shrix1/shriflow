@@ -101,7 +101,7 @@ The HUD now has TWO layouts behind one HudState contract, chosen per show by
   a black dropdown BELOW the notch. No chips — Esc cancels, release confirms.
 - **Bottom pill** (Bottom, or Auto with the frontmost window on a non-notch
   screen): the dark 130×28 capsule with a **subtle gray ✕ circle** (20 pt),
-  **~10 thick rounded "equalizer" bars**, and a **solid white ✓ circle**.
+  **a dense 16-bar smoothed wave**, and a **solid white ✓ circle**.
 Both are invisible to `native automate`, so verify by eye. Levels come from
 the live `audio_level` (RMS @ ~30 Hz).
 
@@ -137,17 +137,24 @@ the live `audio_level` (RMS @ ~30 Hz).
       height/2 for both axes).
 - [ ] ✕ sits in a subtle gray circle on the left and ✓ in a solid white circle
       on the right, each ~20 pt.
-- [ ] The center is ~10 **thick, evenly spaced, rounded** bars — a crisp
-      equalizer, **not** thin sparse lines or dots, and not cramped/glitchy.
-- [ ] At silence the bars rest as a row of small **3×4 nubs** (a flat idle
+- [ ] The center is a **dense 16-bar smoothed wave** (2 pt bars, 1-2-1
+      neighbor smoothing) reading as ONE organic Wispr-style wave — never
+      discrete equalizer poles, sparse lines, or dots.
+- [ ] At silence the bars rest as a row of small **2×3 nubs** (a flat idle
       floor) — neither a dead-flat line nor fully collapsed.
 
-**Ripple responsiveness**
-- [ ] Speaking makes the bars **ripple** left→right and rise with your voice;
-      louder speech pushes them toward full height (~14 pt) and they ease back
+**Wave responsiveness**
+- [ ] Speaking makes the wave **flow** left→right and swell with your voice;
+      louder speech pushes it toward full height (~16 pt) and it eases back
       down smoothly on a pause — no lock-step flicker, stutter, or glitch.
-- [ ] A short loud syllable produces a visible travelling bump (the rolling-max
-      attack), not an instantaneous whole-row jump.
+- [ ] A short loud syllable produces a smooth travelling swell, not an
+      isolated single-bar spike (smoothing spreads it into neighbors).
+
+**Dismissal / animation**
+- [ ] Clicking **Copy** on the fallback card dismisses it — the panel fades
+      out (~180 ms ease-in); ✕ and every auto-hide use the same fade.
+- [ ] Starting a new dictation DURING a fade brings the HUD back instantly at
+      full opacity (no half-faded ghost, no vanishing mid-recording).
 
 **Chips / interaction (20 pt targets)**
 - [ ] Clicking the ✕ circle → `.panel{.cancel_pressed}`; clicking the ✓ circle →

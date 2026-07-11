@@ -124,6 +124,15 @@ pub fn runTranscribe(
     if (opts.language.len > 0) {
         parts.append(scratch, .{ .field = .{ .name = "language", .value = opts.language.slice() } }) catch {};
     }
+    // Deterministic decode (provider recommendation; parity with the local
+    // whisper path, which has always pinned temperature 0).
+    var temp_buf: [16]u8 = undefined;
+    const temp = std.fmt.bufPrint(&temp_buf, "{d}", .{opts.temperature}) catch "0";
+    parts.append(scratch, .{ .field = .{ .name = "temperature", .value = temp } }) catch {};
+    // Vocabulary/context bias — see contracts.stt_bias_prompt.
+    if (opts.prompt.len > 0) {
+        parts.append(scratch, .{ .field = .{ .name = "prompt", .value = opts.prompt.slice() } }) catch {};
+    }
 
     const body = net_http.buildMultipart(scratch, boundary, parts.items) catch {
         postErr(sink, opts.engine, .internal, 0, "oom");
@@ -286,6 +295,9 @@ const MockTransport = struct {
     url_len: usize = 0,
     captured_method: net_http.Method = .GET,
     captured_body_has: bool = false,
+    saw_temperature: bool = false,
+    saw_prompt: bool = false,
+    saw_language: bool = false,
     saw_auth: bool = false,
 
     fn transport(self: *MockTransport) net_http.Transport {
@@ -310,6 +322,9 @@ const MockTransport = struct {
         @memcpy(self.url_buf[0..self.url_len], url[0..self.url_len]);
         self.captured_body_has = std.mem.indexOf(u8, body, "verbose_json") != null and
             std.mem.indexOf(u8, body, "RIFF") != null;
+        self.saw_temperature = std.mem.indexOf(u8, body, "name=\"temperature\"") != null;
+        self.saw_prompt = std.mem.indexOf(u8, body, "name=\"prompt\"") != null;
+        self.saw_language = std.mem.indexOf(u8, body, "name=\"language\"") != null;
         for (headers) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "authorization") and std.mem.startsWith(u8, h.value, "Bearer ")) self.saw_auth = true;
         }
@@ -365,6 +380,22 @@ test "happy path posts one done with parsed text" {
     try testing.expect(std.mem.endsWith(u8, mock.capturedUrl(), "/audio/transcriptions"));
     try testing.expect(mock.captured_body_has); // WAV + verbose_json in the multipart
     try testing.expect(mock.saw_auth); // Bearer key sent
+    // Accuracy levers ride every request: temperature always; prompt/language
+    // when the session provides them (see the dedicated test below).
+    try testing.expect(mock.saw_temperature);
+}
+
+test "accuracy fields (language, temperature, prompt) reach the multipart body" {
+    var mock = MockTransport{ .status = 200, .resp_body = "{\"text\":\"ok\",\"duration\":0.5}" };
+    var opts = optsFor(.groq, "whisper-large-v3", "sk-abc");
+    opts.language = contracts.Buf(8).init("en");
+    opts.prompt = contracts.Buf(512).init(contracts.stt_bias_prompt);
+    var cap = try runWithMock(&mock, opts);
+    defer cap.deinit(testing.allocator);
+
+    try testing.expect(mock.saw_language);
+    try testing.expect(mock.saw_temperature);
+    try testing.expect(mock.saw_prompt);
 }
 
 test "401 maps to auth error" {

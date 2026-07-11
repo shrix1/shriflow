@@ -328,6 +328,19 @@ pub fn barHeight(v: f64, min_h: f64, max_h: f64) f64 {
     return min_h + std.math.clamp(v, 0.0, 1.0) * (max_h - min_h);
 }
 
+/// Neighbor-smoothed level for bar `i` of `levels[0..n]` — a 1-2-1 kernel
+/// (edges clamp to self) that turns independent pole heights into one
+/// continuous envelope: the Wispr-style organic wave. Weights sum to 1, so a
+/// flat input passes through unchanged and no level ever exceeds the max of
+/// its neighborhood.
+pub fn smoothedLevel(levels: []const f32, i: usize) f64 {
+    if (levels.len == 0) return 0;
+    const cur: f64 = levels[i];
+    const prev: f64 = if (i > 0) levels[i - 1] else cur;
+    const next: f64 = if (i + 1 < levels.len) levels[i + 1] else cur;
+    return 0.25 * prev + 0.5 * cur + 0.25 * next;
+}
+
 /// Left-edge x of bar `i` of `n` (each `bar_w` wide) laid out centered in
 /// [left,right] with a uniform gap — symmetric about the span center, so bar i
 /// and bar n-1-i mirror. Assumes n>=1 and pitch (span/n) >= bar_w (both hold
@@ -342,6 +355,11 @@ export fn shriflow_wave_gain(rms: f32) callconv(.c) f32 {
 }
 export fn shriflow_bar_height(v: f64, min_h: f64, max_h: f64) callconv(.c) f64 {
     return barHeight(v, min_h, max_h);
+}
+/// Smoothed level for bar `i` over the shim's gBars ring (first `n` slots).
+export fn shriflow_bar_level(levels: [*]const f32, n: c_int, i: c_int) callconv(.c) f64 {
+    if (n <= 0 or i < 0 or i >= n) return 0;
+    return smoothedLevel(levels[0..@intCast(n)], @intCast(i));
 }
 export fn shriflow_bar_x(left: f64, right: f64, n: c_int, bar_w: f64, i: c_int) callconv(.c) f64 {
     if (n <= 0) return left;
@@ -548,6 +566,24 @@ test "resolveMode: full placement matrix" {
     try std.testing.expectEqual(Mode.notch, resolveMode(.auto, true, true));
     try std.testing.expectEqual(Mode.bottom, resolveMode(.auto, false, true)); // external target keeps bottom
     try std.testing.expectEqual(Mode.bottom, resolveMode(.auto, false, false));
+}
+
+test "smoothedLevel: 1-2-1 kernel, edge clamp, flat passthrough" {
+    const eps = 1e-9;
+    // Flat input is unchanged (weights sum to 1).
+    const flat = [_]f32{ 0.5, 0.5, 0.5, 0.5 };
+    for (0..flat.len) |i| try std.testing.expect(@abs(smoothedLevel(&flat, i) - 0.5) < eps);
+    // A lone spike spreads into its neighbors and loses half its height.
+    const spike = [_]f32{ 0, 0, 1, 0, 0 };
+    try std.testing.expect(@abs(smoothedLevel(&spike, 2) - 0.5) < eps);
+    try std.testing.expect(@abs(smoothedLevel(&spike, 1) - 0.25) < eps);
+    try std.testing.expect(@abs(smoothedLevel(&spike, 3) - 0.25) < eps);
+    try std.testing.expect(@abs(smoothedLevel(&spike, 0) - 0.0) < eps);
+    // Edges clamp to self: a hot first bar keeps 3/4 of its level.
+    const edge = [_]f32{ 1, 0 };
+    try std.testing.expect(@abs(smoothedLevel(&edge, 0) - 0.75) < eps);
+    // Empty input is safe.
+    try std.testing.expectEqual(@as(f64, 0), smoothedLevel(&.{}, 0));
 }
 
 test "barX: fits the span, uniform gaps, symmetric about the center" {

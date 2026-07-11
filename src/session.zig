@@ -221,6 +221,12 @@ pub const Session = struct {
         return self.audio[0..self.audio_len];
     }
 
+    /// Mutable view for in-place preprocessing (peak normalization) between
+    /// record-end and transcription kickoff.
+    pub fn samplesMut(self: *Session) []i16 {
+        return self.audio[0..self.audio_len];
+    }
+
     pub fn setRaw(self: *Session, text: []const u8) void {
         const n = @min(text.len, max_text);
         @memcpy(self.raw_buf[0..n], text[0..n]);
@@ -249,14 +255,60 @@ pub const Session = struct {
 
 /// STT options for the active engine, with the resolved API key. Pure — the
 /// key is looked up by the caller (main.zig, from the key cache/Keychain).
-pub fn sttOptsFor(s: *const Session, api_key: []const u8) contracts.SttOpts {
+/// `prev_tail` is the tail of the previous final transcript (or empty) —
+/// appended after the vocabulary-bias prompt for continuity. Whisper keeps
+/// the LAST 224 tokens of a long prompt, so recency wins naturally.
+pub fn sttOptsFor(s: *const Session, api_key: []const u8, prev_tail: []const u8) contracts.SttOpts {
     const cloud = s.active.stt_mode == .cloud;
-    return .{
+    var opts = contracts.SttOpts{
         .engine = if (cloud) s.active.cloud_engine else .whispercpp,
         .model = if (cloud) s.active.cloud_model else s.active.local_model,
-        .language = s.active.language,
+        // Auto-detect on 1-3 s command clips is prime substitution territory;
+        // empty pins English (Groq: an explicit language improves accuracy
+        // AND latency). A Settings language picker is the non-English follow-on.
+        .language = if (s.active.language.len > 0) s.active.language else contracts.Buf(8).init("en"),
+        .temperature = 0,
         .api_key = contracts.Buf(256).init(api_key),
     };
+    var buf: [512]u8 = undefined;
+    const tail = prev_tail[prev_tail.len -| 200..];
+    const p = std.fmt.bufPrint(&buf, "{s}{s}", .{ contracts.stt_bias_prompt, tail }) catch contracts.stt_bias_prompt;
+    opts.prompt = contracts.Buf(512).init(p);
+    return opts;
+}
+
+/// Peak-normalize a quiet clip in place: quiet speech measurably hurts ASR,
+/// and dictation mics often run at low gain. Scales toward ~90% full-scale
+/// when the peak is under ~40% FS, gain capped at 8x so a pure noise-floor
+/// clip is never blasted into fake speech. Loud and silent clips are left
+/// untouched. Returns the applied gain (1.0 = untouched).
+pub fn normalizePeak(samples: []i16) f32 {
+    var peak: i32 = 0;
+    for (samples) |s| {
+        const a: i32 = @intCast(@abs(@as(i32, s)));
+        if (a > peak) peak = a;
+    }
+    const full: f32 = 32767.0;
+    const p: f32 = @floatFromInt(peak);
+    if (peak == 0 or p >= 0.4 * full) return 1.0;
+    const gain = @min(0.9 * full / p, 8.0);
+    for (samples) |*s| {
+        const scaled = @as(f32, @floatFromInt(s.*)) * gain;
+        s.* = if (scaled >= 32767.0) 32767 else if (scaled <= -32768.0) -32768 else @intFromFloat(scaled);
+    }
+    return gain;
+}
+
+/// Near-silence gate: a push-to-talk trigger with no real speech must never
+/// reach the API — Whisper hallucinates stock phrases ("Thanks for
+/// watching!") on silent clips. Peak under ~1% of full-scale = nobody spoke.
+pub fn isNearSilent(samples: []const i16) bool {
+    var peak: i32 = 0;
+    for (samples) |s| {
+        const a: i32 = @intCast(@abs(@as(i32, s)));
+        if (a > peak) peak = a;
+    }
+    return peak < 330;
 }
 
 /// Which engine id the active session transcribes with.
@@ -512,4 +564,52 @@ test "pure decisions" {
     try std.testing.expectEqual(contracts.SessionState.card, afterInject(.no_target));
     try std.testing.expectEqual(contracts.SessionState.err, afterInject(.failed));
     try std.testing.expectEqual(contracts.HudState.success, std.meta.activeTag(hudAfterInject(.injected)));
+}
+
+test "stt opts pin the accuracy levers: en default, temperature 0, bias prompt + tail" {
+    var s: Session = undefined;
+    s.active = .{};
+    s.active.stt_mode = .cloud;
+
+    // Empty Settings.language pins English (never auto-detect on short clips).
+    const opts = sttOptsFor(&s, "sk-key", "we shipped the notch overlay yesterday");
+    try std.testing.expectEqualStrings("en", opts.language.slice());
+    try std.testing.expectEqual(@as(f32, 0), opts.temperature);
+    // Prompt = static vocabulary bias + the previous transcript's tail.
+    try std.testing.expect(std.mem.startsWith(u8, opts.prompt.slice(), "The user dictates"));
+    try std.testing.expect(std.mem.indexOf(u8, opts.prompt.slice(), "click copy") != null);
+    try std.testing.expect(std.mem.endsWith(u8, opts.prompt.slice(), "notch overlay yesterday"));
+
+    // An explicit language wins over the pin.
+    s.active.language = contracts.Buf(8).init("de");
+    try std.testing.expectEqualStrings("de", sttOptsFor(&s, "k", "").language.slice());
+}
+
+test "normalizePeak boosts quiet clips, caps gain, leaves loud/silent alone" {
+    // Quiet clip (peak 5% FS) → scaled up, capped at 8x.
+    var quiet = [_]i16{ 1638, -1638, 800, 0 }; // peak ≈ 5% of 32767
+    const g = normalizePeak(&quiet);
+    try std.testing.expectEqual(@as(f32, 8.0), g); // 0.9*FS/peak > 8 → cap
+    try std.testing.expectEqual(@as(i16, 1638 * 8), quiet[0]);
+    try std.testing.expectEqual(@as(i16, 0), quiet[3]); // zeros stay zero
+
+    // Moderately quiet (peak 30% FS) → scaled toward 90% FS.
+    var mid = [_]i16{ 9830, -9830 };
+    const g2 = normalizePeak(&mid);
+    try std.testing.expect(g2 > 2.9 and g2 < 3.1); // 0.9*32767/9830 ≈ 3.0
+    try std.testing.expect(@abs(@as(i32, mid[0]) - 29490) < 40);
+
+    // Loud clip untouched; all-zero clip untouched.
+    var loud = [_]i16{ 20000, -20000 };
+    try std.testing.expectEqual(@as(f32, 1.0), normalizePeak(&loud));
+    try std.testing.expectEqual(@as(i16, 20000), loud[0]);
+    var zero = [_]i16{ 0, 0 };
+    try std.testing.expectEqual(@as(f32, 1.0), normalizePeak(&zero));
+}
+
+test "near-silence gate: silence blocked, real speech passes" {
+    const silent = [_]i16{ 12, -30, 200, -180 }; // < 1% FS
+    try std.testing.expect(isNearSilent(&silent));
+    const speech = [_]i16{ 12, 4000, -3500, 200 };
+    try std.testing.expect(!isNearSilent(&speech));
 }

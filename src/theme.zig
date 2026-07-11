@@ -57,11 +57,13 @@ pub const card_min_height: f32 = 120;
 // Round ✕ / ✓ chips flanking the wave (20pt circles, 4pt inset from the edges).
 pub const chip_diameter: f32 = 20;
 pub const chip_pad: f32 = 4;
-// Equalizer wave: ~10 slim rounded bars rippling between the chips.
-pub const wave_bars: usize = 10;
-pub const wave_bar_width: f32 = 3;
-pub const wave_min_h: f32 = 4; // idle nub height
-pub const wave_max_h: f32 = 14; // full-level height
+// Wispr-style wave: DENSE thin bars (the full 16-slot ring) whose heights are
+// neighbor-smoothed at draw time, so the ripple reads as one organic wave
+// instead of discrete equalizer poles.
+pub const wave_bars: usize = 16;
+pub const wave_bar_width: f32 = 2;
+pub const wave_min_h: f32 = 3; // idle nub height
+pub const wave_max_h: f32 = 16; // full-level height
 pub const wave_inner_pad: f32 = 5; // gap between a chip and the wave block
 
 // --- Notch HUD (camera-housing overlay) ------------------------------------
@@ -74,8 +76,8 @@ pub const wave_inner_pad: f32 = 5; // gap between a chip and the wave block
 pub const hud_notch_bg = Rgba.hex(0x000000); // MUST stay opaque true black
 pub const notch_wing_w: f32 = 44; // black extension either side of the notch
 pub const notch_bottom_radius: f32 = 14; // closed-shape bottom corners (top = 0)
-pub const notch_bar_count: usize = 5; // small equalizer in the left wing
-pub const notch_bar_w: f32 = 3;
+pub const notch_bar_count: usize = 7; // small dense wave in the left wing
+pub const notch_bar_w: f32 = 2;
 pub const notch_bar_min_h: f32 = 4; // idle nub
 pub const notch_bar_max_h: f32 = 16; // full-level
 pub const notch_wave_inner_pad: f32 = 8; // wing edge → first/last bar

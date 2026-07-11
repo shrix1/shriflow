@@ -57,6 +57,7 @@ fn extendModule(b: *std.Build, mod: *std.Build.Module, build_opts_mod: *std.Buil
     mod.linkFramework("AudioToolbox", .{}); // AudioUnit HAL mic capture
     mod.linkFramework("IOKit", .{}); // IOHIDCheckAccess (Input Monitoring)
     mod.linkFramework("Security", .{}); // SecItem* keychain (API-key store)
+    mod.linkFramework("QuartzCore", .{}); // CAMediaTimingFunction (HUD fade)
 
     // P2b: vendored whisper.cpp (Metal GPU + Accelerate) — compiled ONLY when
     // `-Dlocal-stt=true`, so the default cloud-only build (and P0/other phases)

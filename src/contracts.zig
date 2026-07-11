@@ -211,11 +211,26 @@ pub const SttOpts = struct {
     model: Buf(64),
     /// ISO 639-1 hint; empty = auto.
     language: Buf(8) = .{},
+    /// Decoding temperature — 0 for deterministic transcription (Groq's own
+    /// recommendation; the local whisper path has always pinned 0).
+    temperature: f32 = 0,
+    /// Whisper context/bias prompt (≤224 tokens; the LAST 224 are kept).
+    /// Natural example sentences bias recognition toward their vocabulary —
+    /// the documented fix for same-length phonetic substitutions.
+    prompt: Buf(512) = .{},
     /// API key (looked up by session from store.keys before the call).
     api_key: Buf(256) = .{},
     /// Custom base URL for .custom_compat (and overridable per engine).
     base_url: Buf(256) = .{},
 };
+
+/// Static vocabulary bias for the Whisper `prompt` field, phrased as natural
+/// example text (word lists are followed less reliably — OpenAI cookbook).
+/// The session appends the previous transcript's tail for continuity.
+pub const stt_bias_prompt =
+    "The user dictates notes and short commands on a Mac - things like: " ++
+    "click copy, paste that, select all, open settings, fix the bug in " ++
+    "`injectFinal`, then ship the app. ";
 
 /// Posted by engines from worker threads; the session wires a sink that
 /// forwards into the Bridge.
@@ -289,6 +304,9 @@ pub const format_system_prompt =
     \\You clean up dictated speech transcripts. Fix grammar, punctuation,
     \\capitalization, and obvious transcription artifacts. Remove filler words
     \\(um, uh, like) and self-corrections, keeping the speaker's final intent.
+    \\The transcript may contain phonetic mis-hearings; when a phrase is
+    \\clearly a mis-transcription of the obviously intended phrase in context,
+    \\correct it.
     \\
     \\Then shape the text for readability, in plain markdown, guided by what
     \\the content is:
@@ -425,7 +443,11 @@ pub const Settings = struct {
 
     stt_mode: enum { local, cloud } = .cloud,
     cloud_engine: EngineId = .groq,
-    cloud_model: Buf(64) = Buf(64).init("whisper-large-v3-turbo"),
+    // Accuracy-first default: Groq's own table has large-v3 at 10.3% WER vs
+    // turbo's 12%, both far faster than real-time for our clip lengths and
+    // the cost delta is fractions of a cent per utterance. Turbo stays in
+    // the dropdown for anyone who wants it.
+    cloud_model: Buf(64) = Buf(64).init("whisper-large-v3"),
     local_model: Buf(64) = Buf(64).init("small-q5_1"),
 
     formatter_enabled: bool = true,
