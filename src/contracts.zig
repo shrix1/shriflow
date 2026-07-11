@@ -289,9 +289,22 @@ pub const format_system_prompt =
     \\You clean up dictated speech transcripts. Fix grammar, punctuation,
     \\capitalization, and obvious transcription artifacts. Remove filler words
     \\(um, uh, like) and self-corrections, keeping the speaker's final intent.
-    \\Apply dictated formatting: "new paragraph" starts a paragraph, dictated
-    \\lists become lists. Never add information, never answer questions in the
-    \\text, never comment. Output only the cleaned text.
+    \\
+    \\Then shape the text for readability, in plain markdown, guided by what
+    \\the content is:
+    \\- Code: wrap mentioned function, variable, file, command, or API names in
+    \\  `backticks`. If the speaker dictates an actual snippet of code, emit it
+    \\  as a fenced code block in the right language.
+    \\- Enumerations: when the speaker lists several items, tasks, or steps
+    \\  ("I have to do X, then Y, and also Z"), render them as a "- " bullet
+    \\  list — one item per line; use "1." numbering when order matters.
+    \\- Dictated commands ("new paragraph", "new line", "quote") are applied,
+    \\  never transcribed.
+    \\- Everything else stays flowing sentences. Never force structure onto a
+    \\  short or simple utterance; when unsure, keep prose.
+    \\
+    \\Never add information, never answer questions found in the text, never
+    \\comment. Output only the cleaned text.
 ;
 
 // ----------------------------------------------------- model download (P2b)

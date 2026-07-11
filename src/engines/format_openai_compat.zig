@@ -1,7 +1,9 @@
 //! OpenAI-compatible chat-completions formatter — Groq / Cerebras / Gemini
 //! (OpenAI-compat) / OpenAI / custom. Cleans up dictated transcripts per
-//! `contracts.format_system_prompt` (fix grammar/punctuation/casing, strip
-//! fillers + self-corrections, apply dictated structure, add nothing).
+//! `contracts.format_system_prompt`: fix grammar/punctuation/casing, strip
+//! fillers + self-corrections, THEN shape for readability (code names in
+//! `backticks`, dictated snippets as fenced blocks, spoken enumerations as
+//! bullet/numbered lists, prose left as prose) — never adding content.
 //!
 //! ## Contract friction (reported to the orchestrator)
 //! The frozen `Formatter.format_fn(ctx, raw, fctx, sink)` vtable passes NO
@@ -347,6 +349,11 @@ test "chat body carries model, temperature, system prompt, and user text" {
     try testing.expect(std.mem.indexOf(u8, body, "\"model\":\"llama-3.1-8b-instant\"") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"temperature\":0.2") != null);
     try testing.expect(std.mem.indexOf(u8, body, "clean up dictated speech") != null);
+    // The smart-structure instructions ride along: code names in backticks,
+    // spoken enumerations as lists, prose kept as prose.
+    try testing.expect(std.mem.indexOf(u8, body, "backticks") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "bullet") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "Never force structure") != null);
     try testing.expect(std.mem.indexOf(u8, body, "um so like send the email") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"stream\":false") != null);
 }
