@@ -443,6 +443,7 @@ fn scanInstalledModels(model: *Model) void {
 /// synchronously; reverts to available if the worker can't start.
 fn startModelDownload(model: *Model, id: []const u8) void {
     const i = localIndex(id) orelse return;
+    if (model.dl_state[i] == .downloading) return; // already in flight — no double-spawn
     model.dl_state[i] = .downloading;
     model.dl_pct[i] = 0;
     if (@import("builtin").is_test) return; // never touch the network in unit tests
@@ -451,11 +452,13 @@ fn startModelDownload(model: *Model, id: []const u8) void {
         model.dl_state[i] = .available; // no models dir → nothing to download into
         return;
     }
+    // Safe reset: the .downloading guard above means no worker for slot i is
+    // live, so this plain store races nothing.
     g_dl_cancels[i] = .{}; // fresh cancel token for this attempt
     // Registry literal (static lifetime): the worker holds the id for minutes.
     const worker_id = ui.local_models[i].id;
     const th = std.Thread.spawn(.{}, session.stt.models.download, .{
-        engine_gpa, g_models_dir, worker_id, g_bus.dlSink(0), &g_dl_cancels[i],
+        engine_gpa, g_models_dir, worker_id, g_bus.dlSink(), &g_dl_cancels[i],
     }) catch {
         model.dl_state[i] = .available;
         return;
@@ -773,6 +776,12 @@ fn kickoffFormat(model: *Model) void {
         return;
     };
     const key = g_keys[ui.providerIndex(fid)].slice();
+    // No key configured → skip the doomed 401 round-trip (which would burn up to
+    // format_timeout_ms before falling back) and inject the raw transcript now.
+    if (key.len == 0) {
+        injectFinal(model);
+        return;
+    }
     const fctx = contracts.FormatCtx{
         .engine = fid,
         .model = g_session.active.formatter_model,

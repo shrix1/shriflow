@@ -85,6 +85,13 @@ pub const EngineBus = struct {
     count: usize = 0,
     drops: usize = 0,
     stamps: [stamp_slots]StampCtx = @splat(.{}),
+    /// A DEDICATED stamp context for model downloads — never a round-robin slot.
+    /// A download worker holds its sink's `*StampCtx` for MINUTES (a 574 MB
+    /// transfer), far longer than an STT/format worker, so it must not live in
+    /// `stamps[]` where `sttSink`/`fmtSink` for a seq ≡ 0 (mod 64) would overwrite
+    /// it (dropping that dictation's result + racing the download's reads).
+    /// Always stamped seq 0; `.download` is handled above the stale-seq guard.
+    dl_stamp: StampCtx = .{},
 
     const StampCtx = struct { bus: *EngineBus = undefined, seq: u64 = 0 };
 
@@ -140,14 +147,15 @@ pub const EngineBus = struct {
         slot.* = .{ .bus = self, .seq = seq };
         return .{ .ctx = slot, .post_fn = postFmt };
     }
-    /// A model-download sink (`models.DownloadSink`) stamping every post with
-    /// `seq`. main.zig stamps downloads with seq 0 (they're session-independent),
-    /// and `handleEngine` handles `.download` ABOVE the stale-seq guard so a
-    /// dictation bumping the session seq never drops download progress.
-    pub fn dlSink(self: *EngineBus, seq: u64) stt.models.DownloadSink {
-        const slot = &self.stamps[seq % stamp_slots];
-        slot.* = .{ .bus = self, .seq = seq };
-        return .{ .ctx = slot, .post_fn = postDl };
+    /// A model-download sink (`models.DownloadSink`). Downloads are
+    /// session-independent, so they post seq 0 through the DEDICATED `dl_stamp`
+    /// (never a round-robin slot — see `dl_stamp`), and `handleEngine` handles
+    /// `.download` ABOVE the stale-seq guard so a dictation bumping the session
+    /// seq never drops download progress. Concurrent downloads share `dl_stamp`
+    /// with identical `{bus, 0}` content — benign.
+    pub fn dlSink(self: *EngineBus) stt.models.DownloadSink {
+        self.dl_stamp = .{ .bus = self, .seq = 0 };
+        return .{ .ctx = &self.dl_stamp, .post_fn = postDl };
     }
 };
 
@@ -398,15 +406,20 @@ test "engine bus fifo + stamped sink forwarding" {
     try std.testing.expectEqual(@as(usize, 0), b.drain(&out));
 }
 
-test "engine bus dlSink stamps download events with seq 0" {
+test "engine bus dlSink stamps download events with seq 0 via the dedicated slot" {
     var b = EngineBus{};
-    b.dlSink(0).post(.{ .model = contracts.Buf(64).init("small-q5_1"), .pct = 42, .done = false });
+    // A dictation reuses round-robin slot 0 (seq 64 % 64 == 0); the download's
+    // dedicated dl_stamp must be independent so neither clobbers the other.
+    _ = b.sttSink(64);
+    b.dlSink().post(.{ .model = contracts.Buf(64).init("small-q5_1"), .pct = 42, .done = false });
     var out: [4]Stamped = undefined;
     try std.testing.expectEqual(@as(usize, 1), b.drain(&out));
     try std.testing.expectEqual(@as(u64, 0), out[0].seq);
     try std.testing.expectEqual(EngineEvent.download, std.meta.activeTag(out[0].ev));
     try std.testing.expectEqual(@as(u8, 42), out[0].ev.download.pct);
     try std.testing.expect(!out[0].ev.download.done);
+    // The download's stamp ctx is NOT the round-robin slot the dictation used.
+    try std.testing.expect(&b.dl_stamp != &b.stamps[64 % EngineBus.stamp_slots]);
 }
 
 test "engine bus stamps distinguish sessions (stale-result guard)" {
