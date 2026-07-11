@@ -627,9 +627,10 @@ static void hud_fire(int action) {
 - (void)drawCancelChip:(NSRect)r {
     [themeColor(C_CANCEL) set];  // subtle gray circle
     [[NSBezierPath bezierPathWithOvalInRect:r] fill];
+    // Glyph scales with the chip (~half its diameter).
     [self drawText:@"✕"
                 in:NSMakeRect(NSMidX(r) - 10, NSMidY(r) - 10, 20, 20)
-             color:themeColor(C_TEXT) size:14 align:NSTextAlignmentCenter];
+             color:themeColor(C_TEXT) size:MAX(10, r.size.width * 0.45) align:NSTextAlignmentCenter];
 }
 - (void)drawConfirmChip:(NSRect)r {
     [themeColor(C_CONFIRM) set];  // solid white circle

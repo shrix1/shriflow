@@ -100,7 +100,7 @@ The HUD now has TWO layouts behind one HudState contract, chosen per show by
   LEFT wing, spinner/✓ there too; the fallback card / error message expands as
   a black dropdown BELOW the notch. No chips — Esc cancels, release confirms.
 - **Bottom pill** (Bottom, or Auto with the frontmost window on a non-notch
-  screen): the dark 210×48 capsule with a **subtle gray ✕ circle** (32 pt),
+  screen): the dark 160×36 capsule with a **subtle gray ✕ circle** (24 pt),
   **~10 thick rounded "equalizer" bars**, and a **solid white ✓ circle**.
 Both are invisible to `native automate`, so verify by eye. Levels come from
 the live `audio_level` (RMS @ ~30 Hz).
@@ -130,28 +130,28 @@ the live `audio_level` (RMS @ ~30 Hz).
       mid-recording falls back (debounced re-anchor) without a crash.
 
 **Bottom pill (placement=Bottom; full regression sweep of the original HUD)**
-- [ ] Pill is a clean **capsule** — a 210×48 rounded rectangle with true
+- [ ] Pill is a clean **capsule** — a compact 160×36 rounded rectangle with true
       semicircular ends and flat top/bottom, **never a stretched oval / "rugby
       ball"** (regression: passing the 999 sentinel to both x/y radii made AppKit
       clamp to width/2 × height/2 → an ellipse; the radius is now clamped to
       height/2 for both axes).
 - [ ] ✕ sits in a subtle gray circle on the left and ✓ in a solid white circle
-      on the right, each ~32 pt.
+      on the right, each ~24 pt.
 - [ ] The center is ~10 **thick, evenly spaced, rounded** bars — a crisp
       equalizer, **not** thin sparse lines or dots, and not cramped/glitchy.
-- [ ] At silence the bars rest as a row of small **5×6 nubs** (a flat idle
+- [ ] At silence the bars rest as a row of small **4×5 nubs** (a flat idle
       floor) — neither a dead-flat line nor fully collapsed.
 
 **Ripple responsiveness**
 - [ ] Speaking makes the bars **ripple** left→right and rise with your voice;
-      louder speech pushes them toward full height (~28 pt) and they ease back
+      louder speech pushes them toward full height (~18 pt) and they ease back
       down smoothly on a pause — no lock-step flicker, stutter, or glitch.
 - [ ] A short loud syllable produces a visible travelling bump (the rolling-max
       attack), not an instantaneous whole-row jump.
 
-**Chips / interaction (32 pt targets)**
+**Chips / interaction (24 pt targets)**
 - [ ] Clicking the ✕ circle → `.panel{.cancel_pressed}`; clicking the ✓ circle →
-      `.panel{.confirm_pressed}`. The larger 32 pt chips are easy to hit.
+      `.panel{.confirm_pressed}`. The 24 pt chips remain comfortable click targets.
 - [ ] Clicking the transparent area around the pill (and the gaps between bars)
       passes through to the app below — hit-testing only claims the two chips.
 
