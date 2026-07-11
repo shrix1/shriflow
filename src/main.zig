@@ -69,6 +69,16 @@ var g_last_text: contracts.Buf(4096) = .{};
 /// Long-lived, thread-safe allocator engines keep worker/context state in.
 const engine_gpa = std.heap.smp_allocator;
 
+/// Resolved ~/Library/Application Support/Shriflow/models — filled by the
+/// boot-time install scan and reused by the model downloader. Empty until
+/// resolved; a resolve failure just leaves downloads/scan unavailable.
+var g_models_dir_buf: [1024]u8 = undefined;
+var g_models_dir: []const u8 = "";
+
+/// Per-model cooperative cancel tokens for in-flight downloads (the download
+/// worker holds a stable pointer to one for the life of the transfer).
+var g_dl_cancels: [ui.local_models.len]session.stt.models.CancelToken = @splat(.{});
+
 // ------------------------------------------------------------------ model
 
 /// A fresh install has NO keys configured (the in-memory `g_keys` cache is
@@ -396,6 +406,77 @@ fn localIndex(id: []const u8) ?usize {
     return null;
 }
 
+/// Resolve (once) the models directory into the static buffer. No-op on failure
+/// (downloads/scan simply stay unavailable rather than crashing a user path).
+fn resolveModelsDir() void {
+    if (g_models_dir.len != 0) return;
+    const asd = session.stt.models.defaultAppSupportDir(engine_gpa) catch return;
+    defer engine_gpa.free(asd);
+    const dir = session.stt.models.modelsDir(engine_gpa, asd) catch return;
+    defer engine_gpa.free(dir);
+    if (dir.len == 0 or dir.len > g_models_dir_buf.len) return;
+    @memcpy(g_models_dir_buf[0..dir.len], dir);
+    g_models_dir = g_models_dir_buf[0..dir.len];
+}
+
+/// Boot-time install scan: mark every local model whose file is actually on
+/// disk (at the exact registry size) as installed — honest state from the first
+/// frame, no fake "installed". Cheap synchronous stat on the loop thread.
+fn scanInstalledModels(model: *Model) void {
+    resolveModelsDir();
+    if (g_models_dir.len == 0) return;
+    var threaded = std.Io.Threaded.init(engine_gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for (ui.local_models, 0..) |lm, i| {
+        const info = session.stt.models.byId(lm.id) orelse continue;
+        if (session.stt.models.isInstalled(io, engine_gpa, g_models_dir, info)) {
+            model.dl_state[i] = .installed;
+            model.dl_pct[i] = 1;
+        }
+    }
+}
+
+/// Kick off a REAL model download on a worker thread (P2b `models.download`),
+/// which streams progress/terminal `DownloadEvent`s into `g_bus` (stamped seq 0)
+/// that `handleEngine` folds into the manager rows. Marks the row downloading
+/// synchronously; reverts to available if the worker can't start.
+fn startModelDownload(model: *Model, id: []const u8) void {
+    const i = localIndex(id) orelse return;
+    model.dl_state[i] = .downloading;
+    model.dl_pct[i] = 0;
+    if (@import("builtin").is_test) return; // never touch the network in unit tests
+    resolveModelsDir();
+    if (g_models_dir.len == 0) {
+        model.dl_state[i] = .available; // no models dir → nothing to download into
+        return;
+    }
+    g_dl_cancels[i] = .{}; // fresh cancel token for this attempt
+    // Registry literal (static lifetime): the worker holds the id for minutes.
+    const worker_id = ui.local_models[i].id;
+    const th = std.Thread.spawn(.{}, session.stt.models.download, .{
+        engine_gpa, g_models_dir, worker_id, g_bus.dlSink(0), &g_dl_cancels[i],
+    }) catch {
+        model.dl_state[i] = .available;
+        return;
+    };
+    th.detach();
+}
+
+/// Fold one download event into the local-model manager rows. A failed or
+/// cancelled download reverts to the honest not-installed state (the `.part`
+/// file stays for a later resume) — never a stuck spinner or a fake "installed".
+fn applyDownload(model: *Model, de: contracts.DownloadEvent) void {
+    const i = localIndex(de.model.slice()) orelse return;
+    if (de.err != null) {
+        model.dl_state[i] = .available;
+        model.dl_pct[i] = 0;
+        return;
+    }
+    model.dl_pct[i] = @as(f32, @floatFromInt(de.pct)) / 100.0;
+    model.dl_state[i] = if (de.done) .installed else .downloading;
+}
+
 fn firstCloudModel(engine: EngineId) contracts.Buf(64) {
     const cat = ui.cloudModels(engine);
     if (cat.len > 0) return contracts.Buf(64).init(cat[0].id);
@@ -416,6 +497,10 @@ fn boot(model: *Model, fx: *Effects) void {
     // Reflect the real TCC state on the onboarding screen from the first frame
     // (the .permission events land in handlePlatform → model.perms).
     g_platform.cmd(.check_permissions);
+
+    // Reflect which local models are actually installed on disk from frame one
+    // (honest not-installed otherwise) — no fake seed state.
+    scanInstalledModels(model);
 
     // The repeating drain: every poll_interval_ms, fold the platform Bridge and
     // the engine bus into the app as ordinary Msgs (the fallback path that
@@ -618,6 +703,13 @@ fn kickoffTranscribe(model: *Model) void {
 
 fn handleEngine(model: *Model, fx: *Effects, item: session.Stamped) void {
     _ = fx;
+    // Model downloads are session-independent (stamped seq 0), so handle them
+    // ABOVE the stale-seq guard — otherwise a dictation bumping g_session.seq
+    // would make the guard drop the download's progress/terminal events.
+    if (item.ev == .download) {
+        applyDownload(model, item.ev.download);
+        return;
+    }
     // Drop a stale worker's result (from a cancelled or older utterance): its
     // seq won't match the current session. Free any owned payload so the late
     // transcript/clean-text doesn't leak.
@@ -641,12 +733,7 @@ fn handleEngine(model: *Model, fx: *Effects, item: session.Stamped) void {
             .fallback_raw => onFmtDone(model, g_session.raw()), // raw is session-owned; no free
             .err => onFmtDone(model, g_session.raw()),
         },
-        .download => |de| { // real P2b progress → the local-model manager rows
-            if (localIndex(de.model.slice())) |i| {
-                model.dl_pct[i] = @as(f32, @floatFromInt(de.pct)) / 100.0;
-                model.dl_state[i] = if (de.done) .installed else .downloading;
-            }
-        },
+        .download => {}, // handled above the stale-seq guard
     }
 }
 
@@ -773,15 +860,10 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.open_picker = .none;
         },
         .pick_local_model => |id| model.settings.local_model = contracts.Buf(64).init(id),
-        // Kick off a model download. The fake progress timer is gone; C4b wires
-        // this to the real P2b downloader (via EngineBus.dlSink → EngineEvent.
-        // download). For now mark the row in-progress without inventing progress.
-        .download_model => |id| {
-            if (localIndex(id)) |i| {
-                model.dl_state[i] = .downloading;
-                model.dl_pct[i] = 0;
-            }
-        },
+        // Kick off a REAL download on a worker thread; its progress/terminal
+        // events stream back through g_bus (seq 0) → handleEngine. Real bytes,
+        // real percent, real "Installed" — never a faked animation.
+        .download_model => |id| startModelDownload(model, id),
 
         // ---- formatting ----
         .toggle_formatter_engine => model.open_picker = if (model.open_picker == .formatter_engine) .none else .formatter_engine,
@@ -886,13 +968,9 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         // Fast-path delivery (if registerDeliver is ever wired) routes through
         // the same handler as the poll drain. In poll-only mode this is unreached.
         .platform => |ev| handlePlatform(model, fx, ev),
-        // P2b download progress feeds the local model manager rows.
-        .download => |ev| {
-            if (localIndex(ev.model.slice())) |i| {
-                model.dl_pct[i] = @as(f32, @floatFromInt(ev.pct)) / 100.0;
-                model.dl_state[i] = if (ev.done) .installed else .downloading;
-            }
-        },
+        // P2b download progress feeds the local model manager rows (fast-path
+        // delivery; the poll drain routes through handleEngine's hoisted arm).
+        .download => |ev| applyDownload(model, ev),
         .stt, .fmt, .fmt_fetch, .fmt_line, .clip, .file_io => {},
     }
 }

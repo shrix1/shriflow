@@ -123,6 +123,10 @@ pub const EngineBus = struct {
         const s: *StampCtx = @ptrCast(@alignCast(ctx));
         s.bus.post(s.seq, .{ .fmt = ev });
     }
+    fn postDl(ctx: *anyopaque, ev: DownloadEvent) void {
+        const s: *StampCtx = @ptrCast(@alignCast(ctx));
+        s.bus.post(s.seq, .{ .download = ev });
+    }
 
     /// A `contracts.SttSink` stamping every post with `seq`.
     pub fn sttSink(self: *EngineBus, seq: u64) contracts.SttSink {
@@ -135,6 +139,15 @@ pub const EngineBus = struct {
         const slot = &self.stamps[seq % stamp_slots];
         slot.* = .{ .bus = self, .seq = seq };
         return .{ .ctx = slot, .post_fn = postFmt };
+    }
+    /// A model-download sink (`models.DownloadSink`) stamping every post with
+    /// `seq`. main.zig stamps downloads with seq 0 (they're session-independent),
+    /// and `handleEngine` handles `.download` ABOVE the stale-seq guard so a
+    /// dictation bumping the session seq never drops download progress.
+    pub fn dlSink(self: *EngineBus, seq: u64) stt.models.DownloadSink {
+        const slot = &self.stamps[seq % stamp_slots];
+        slot.* = .{ .bus = self, .seq = seq };
+        return .{ .ctx = slot, .post_fn = postDl };
     }
 };
 
@@ -383,6 +396,17 @@ test "engine bus fifo + stamped sink forwarding" {
     try std.testing.expectEqualStrings("hi", out[0].ev.stt.done.text);
     try std.testing.expectEqual(EngineEvent.fmt, std.meta.activeTag(out[1].ev));
     try std.testing.expectEqual(@as(usize, 0), b.drain(&out));
+}
+
+test "engine bus dlSink stamps download events with seq 0" {
+    var b = EngineBus{};
+    b.dlSink(0).post(.{ .model = contracts.Buf(64).init("small-q5_1"), .pct = 42, .done = false });
+    var out: [4]Stamped = undefined;
+    try std.testing.expectEqual(@as(usize, 1), b.drain(&out));
+    try std.testing.expectEqual(@as(u64, 0), out[0].seq);
+    try std.testing.expectEqual(EngineEvent.download, std.meta.activeTag(out[0].ev));
+    try std.testing.expectEqual(@as(u8, 42), out[0].ev.download.pct);
+    try std.testing.expect(!out[0].ev.download.done);
 }
 
 test "engine bus stamps distinguish sessions (stale-result guard)" {
