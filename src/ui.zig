@@ -241,13 +241,9 @@ pub fn modelOptions(catalog: []const ModelInfo, current: []const u8, arena: std.
     return out;
 }
 
-pub const LocalModelOption = struct { id: []const u8, name: []const u8, size: []const u8, selected: bool };
-
-pub fn localModelOptions(current: []const u8, arena: std.mem.Allocator) []const LocalModelOption {
-    const out = arena.alloc(LocalModelOption, local_models.len) catch return &.{};
-    for (local_models, 0..) |m, i| out[i] = .{ .id = m.id, .name = m.name, .size = m.size, .selected = std.mem.eql(u8, m.id, current) };
-    return out;
-}
+// (The separate on-device chip picker was merged into `localDlRows` — the model
+// list now carries both selection and install state, so there's one source of
+// truth instead of a picker + a manager showing the same three models.)
 
 // --------------------------------------------------------- provider rows
 
@@ -320,12 +316,20 @@ pub const LocalDlRow = struct {
     available: bool,
     pct: f32,
     pct_label: []const u8,
+    /// This model is the one Local mode will use.
+    selected: bool,
+    /// Selection glyph for the row (filled check when selected, else a ring).
+    icon: []const u8,
 };
 
-pub fn localDlRows(states: [local_models.len]DlState, pcts: [local_models.len]f32, arena: std.mem.Allocator) []const LocalDlRow {
+/// One unified list for the Local view: each model's selection state AND its
+/// install state, so "which model" and "is it downloaded" read as one thing.
+/// `current` is the selected local-model id (settings.local_model).
+pub fn localDlRows(states: [local_models.len]DlState, pcts: [local_models.len]f32, current: []const u8, arena: std.mem.Allocator) []const LocalDlRow {
     const out = arena.alloc(LocalDlRow, local_models.len) catch return &.{};
     for (local_models, 0..) |m, i| {
         const pct = pcts[i];
+        const is_sel = std.mem.eql(u8, m.id, current);
         out[i] = .{
             .id = m.id,
             .name = m.name,
@@ -335,6 +339,8 @@ pub fn localDlRows(states: [local_models.len]DlState, pcts: [local_models.len]f3
             .available = states[i] == .available,
             .pct = pct,
             .pct_label = std.fmt.allocPrint(arena, "{d}%", .{@as(u32, @intFromFloat(@round(pct * 100.0)))}) catch "",
+            .selected = is_sel,
+            .icon = if (is_sel) "check-circle" else "circle-dot",
         };
     }
     return out;

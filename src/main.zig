@@ -279,11 +279,29 @@ pub const Model = struct {
     pub fn cloudModelOptions(m: *const Model, arena: std.mem.Allocator) []const ui.ModelOption {
         return ui.modelOptions(ui.cloudModels(m.settings.cloud_engine), m.settings.cloud_model.slice(), arena);
     }
-    pub fn localModelChips(m: *const Model, arena: std.mem.Allocator) []const ui.LocalModelOption {
-        return ui.localModelOptions(m.settings.local_model.slice(), arena);
-    }
+    /// The unified Local model list: each row carries selection + install state.
     pub fn localDlRows(m: *const Model, arena: std.mem.Allocator) []const ui.LocalDlRow {
-        return ui.localDlRows(m.dl_state, m.dl_pct, arena);
+        return ui.localDlRows(m.dl_state, m.dl_pct, m.settings.local_model.slice(), arena);
+    }
+
+    // -------- "what's active" summary + local readiness --------
+    /// One-line summary of exactly what transcription is set to right now, shown
+    /// at the top of the Transcription tab so the selection is never ambiguous.
+    pub fn activeSttSummary(m: *const Model, arena: std.mem.Allocator) []const u8 {
+        if (m.settings.stt_mode == .cloud) {
+            return std.fmt.allocPrint(arena, "Cloud · {s} · {s}", .{ ui.engineName(m.settings.cloud_engine), m.cloudModelName() }) catch "Cloud";
+        }
+        return std.fmt.allocPrint(arena, "Local · {s}", .{ui.localModelName(m.settings.local_model.slice())}) catch "Local";
+    }
+    pub fn selectedLocalName(m: *const Model) []const u8 {
+        return ui.localModelName(m.settings.local_model.slice());
+    }
+    /// True when Local mode is on but the chosen on-device model isn't downloaded
+    /// — so we can warn "download it to use Local".
+    pub fn selectedLocalMissing(m: *const Model) bool {
+        if (m.settings.stt_mode != .local) return false;
+        if (localIndex(m.settings.local_model.slice())) |i| return m.dl_state[i] != .installed;
+        return false;
     }
 
     // -------- formatting --------

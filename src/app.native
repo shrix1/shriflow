@@ -90,6 +90,11 @@
           <!-- ----------------------------------------------- Transcription -->
           <if test="{secTranscription}">
             <column gap="24">
+              <!-- Always-visible summary of exactly what's selected right now. -->
+              <column gap="4" background="surface" radius="md" padding="16" border-color="border">
+                <text foreground="text_muted">Currently transcribing with</text>
+                <text size="heading">{activeSttSummary}</text>
+              </column>
               <column gap="8">
                 <text foreground="text_muted">Transcription mode</text>
                 <toggle-group gap="4" label="Transcription mode">
@@ -156,40 +161,47 @@
                 </column>
               </if>
               <else>
-                <column gap="16">
-                  <column gap="8">
-                    <text foreground="text_muted">On-device model</text>
-                    <toggle-group gap="4" label="Local model">
-                      <for each="localModelChips" key="id" as="o">
-                        <toggle-button selected="{o.selected}" on-toggle="pick_local_model:{o.id}">{o.name}</toggle-button>
-                      </for>
-                    </toggle-group>
-                  </column>
-                  <column gap="8">
-                    <text foreground="text_muted">Model manager</text>
-                    <for each="localDlRows" key="id" as="d">
-                      <column background="surface" radius="md" padding="12" gap="8" border-color="border">
-                        <row cross="center" gap="12">
-                          <column grow="1" gap="2">
-                            <text>{d.name}</text>
-                            <text foreground="text_muted">{d.size} · {d.id}</text>
-                          </column>
-                          <if test="{d.installed}">
-                            <text foreground="success">Installed</text>
-                          </if>
-                          <if test="{d.available}">
-                            <button variant="outline" size="sm" icon="download" on-press="download_model:{d.id}">Download</button>
-                          </if>
-                          <if test="{d.downloading}">
-                            <text foreground="text_muted">{d.pct_label}</text>
-                          </if>
-                        </row>
-                        <if test="{d.downloading}">
-                          <progress value="{d.pct}" />
+                <column gap="12">
+                  <if test="{selectedLocalMissing}">
+                    <row background="surface" radius="md" padding="12" cross="center" gap="12" border-color="warning">
+                      <icon name="alert" foreground="warning" width="20" height="20" />
+                      <text grow="1" foreground="text_muted">Download {selectedLocalName} below to use Local transcription.</text>
+                    </row>
+                  </if>
+                  <text foreground="text_muted">On-device model — tap one to use it</text>
+                  <for each="localDlRows" key="id" as="d">
+                    <column background="surface" radius="md" padding="12" gap="8" border-color="border" on-press="pick_local_model:{d.id}">
+                      <row cross="center" gap="12">
+                        <if test="{d.selected}">
+                          <icon name="check-circle" foreground="accent" width="20" height="20" />
                         </if>
-                      </column>
-                    </for>
-                  </column>
+                        <else>
+                          <icon name="circle-dot" foreground="text_muted" width="20" height="20" />
+                        </else>
+                        <column grow="1" gap="2">
+                          <row cross="center" gap="8">
+                            <text>{d.name}</text>
+                            <if test="{d.selected}">
+                              <text size="sm" foreground="accent">· Selected</text>
+                            </if>
+                          </row>
+                          <text foreground="text_muted">{d.size} · {d.id}</text>
+                        </column>
+                        <if test="{d.installed}">
+                          <text foreground="success">Installed</text>
+                        </if>
+                        <if test="{d.available}">
+                          <button variant="outline" size="sm" icon="download" on-press="download_model:{d.id}">Download</button>
+                        </if>
+                        <if test="{d.downloading}">
+                          <text foreground="text_muted">{d.pct_label}</text>
+                        </if>
+                      </row>
+                      <if test="{d.downloading}">
+                        <progress value="{d.pct}" />
+                      </if>
+                    </column>
+                  </for>
                 </column>
               </else>
             </column>

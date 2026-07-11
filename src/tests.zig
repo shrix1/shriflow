@@ -152,7 +152,7 @@ test "section tabs switch the settings body" {
     try testing.expect(anyText(tree.root, "Clean up transcripts"));
 }
 
-test "transcription mode switches to local and shows the model chips" {
+test "transcription mode switches to local and lists the on-device models with a selection" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -167,9 +167,12 @@ test "transcription mode switches to local and shows the model chips" {
     try testing.expect(model.isLocal());
 
     tree = try buildTree(arena, &model);
-    // Local model manager row for the default "Balanced" model.
-    _ = try expectByText(tree.root, .toggle_button, "Balanced");
-    try testing.expect(anyText(tree.root, "Model manager"));
+    // The unified list shows every on-device model by its friendly name…
+    try testing.expect(anyText(tree.root, "Quality"));
+    try testing.expect(anyText(tree.root, "Balanced"));
+    try testing.expect(anyText(tree.root, "Light"));
+    // …and marks exactly one — the default (Balanced) — as selected.
+    try testing.expect(anyText(tree.root, "· Selected"));
 }
 
 test "opening the provider dropdown and picking an option updates settings" {
