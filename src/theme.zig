@@ -49,22 +49,22 @@ pub const grid: f32 = 8;
 // --- HUD geometry (mini pill: dark 130×28, slim equalizer bars) ------------
 // Sized down twice per owner feedback (210×48 → 160×36 → 130×28): the pill
 // should whisper, not shout. Everything scales together; same 10-bar ripple.
-pub const pill_width: f32 = 130;
+pub const pill_width: f32 = 80;
 pub const pill_height: f32 = 28;
 pub const pill_bottom_margin: f32 = 48; // gap above screen bottom
 pub const card_width: f32 = 380;
 pub const card_min_height: f32 = 120;
-// Round ✕ / ✓ chips flanking the wave (20pt circles, 4pt inset from the edges).
-pub const chip_diameter: f32 = 20;
-pub const chip_pad: f32 = 4;
-// Wispr-style wave: DENSE thin bars (the full 16-slot ring) whose heights are
-// neighbor-smoothed at draw time, so the ripple reads as one organic wave
-// instead of discrete equalizer poles.
-pub const wave_bars: usize = 16;
+// Round ✕ / ✓ chips flanking the wave (18pt circles, 3pt inset from the edges).
+pub const chip_diameter: f32 = 18;
+pub const chip_pad: f32 = 3;
+// Wispr-style wave: dense thin bars, neighbor-smoothed at draw time so the
+// ripple reads as one organic wave instead of discrete equalizer poles.
+// 10 bars is the densest that fits the 80pt pill (span 30pt, pitch 3 ≥ 2).
+pub const wave_bars: usize = 10;
 pub const wave_bar_width: f32 = 2;
 pub const wave_min_h: f32 = 3; // idle nub height
 pub const wave_max_h: f32 = 16; // full-level height
-pub const wave_inner_pad: f32 = 5; // gap between a chip and the wave block
+pub const wave_inner_pad: f32 = 4; // gap between a chip and the wave block
 
 // --- Notch HUD (camera-housing overlay) ------------------------------------
 // Pure-black wings extending the physical notch left/right; a small equalizer

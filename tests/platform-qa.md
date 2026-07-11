@@ -100,8 +100,8 @@ The HUD now has TWO layouts behind one HudState contract, chosen per show by
   LEFT wing, spinner/✓ there too; the fallback card / error message expands as
   a black dropdown BELOW the notch. No chips — Esc cancels, release confirms.
 - **Bottom pill** (Bottom, or Auto with the frontmost window on a non-notch
-  screen): the dark 130×28 capsule with a **subtle gray ✕ circle** (20 pt),
-  **a dense 16-bar smoothed wave**, and a **solid white ✓ circle**.
+  screen): the dark 80×28 capsule with a **subtle gray ✕ circle** (18 pt),
+  **a dense 10-bar smoothed wave**, and a **solid white ✓ circle**.
 Both are invisible to `native automate`, so verify by eye. Levels come from
 the live `audio_level` (RMS @ ~30 Hz).
 
@@ -130,14 +130,14 @@ the live `audio_level` (RMS @ ~30 Hz).
       mid-recording falls back (debounced re-anchor) without a crash.
 
 **Bottom pill (placement=Bottom; full regression sweep of the original HUD)**
-- [ ] Pill is a clean **capsule** — a mini 130×28 rounded rectangle with true
+- [ ] Pill is a clean **capsule** — a mini 80×28 rounded rectangle with true
       semicircular ends and flat top/bottom, **never a stretched oval / "rugby
       ball"** (regression: passing the 999 sentinel to both x/y radii made AppKit
       clamp to width/2 × height/2 → an ellipse; the radius is now clamped to
       height/2 for both axes).
 - [ ] ✕ sits in a subtle gray circle on the left and ✓ in a solid white circle
-      on the right, each ~20 pt.
-- [ ] The center is a **dense 16-bar smoothed wave** (2 pt bars, 1-2-1
+      on the right, each ~18 pt.
+- [ ] The center is a **dense 10-bar smoothed wave** (2 pt bars, 1-2-1
       neighbor smoothing) reading as ONE organic Wispr-style wave — never
       discrete equalizer poles, sparse lines, or dots.
 - [ ] At silence the bars rest as a row of small **2×3 nubs** (a flat idle
@@ -156,9 +156,9 @@ the live `audio_level` (RMS @ ~30 Hz).
 - [ ] Starting a new dictation DURING a fade brings the HUD back instantly at
       full opacity (no half-faded ghost, no vanishing mid-recording).
 
-**Chips / interaction (20 pt targets)**
+**Chips / interaction (18 pt targets)**
 - [ ] Clicking the ✕ circle → `.panel{.cancel_pressed}`; clicking the ✓ circle →
-      `.panel{.confirm_pressed}`. The 20 pt chips remain usable click targets.
+      `.panel{.confirm_pressed}`. The 18 pt chips remain usable click targets.
 - [ ] Clicking the transparent area around the pill (and the gaps between bars)
       passes through to the app below — hit-testing only claims the two chips.
 
