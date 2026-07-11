@@ -306,6 +306,54 @@ pub fn clockLabel(arena: std.mem.Allocator, ts_ms: i64) []const u8 {
     return std.fmt.allocPrint(arena, "{d}:{d:0>2} {s}", .{ h12, @as(u32, @intCast(@mod(tm.tm_min, 60))), suffix }) catch "";
 }
 
+/// One-line preview of a transcript for a history row. Formatted dictations
+/// can be MULTI-LINE (lists, code blocks) — rendered raw they overflow the
+/// fixed-height row and overlap their neighbors. Collapse every whitespace
+/// run (including newlines) to a single space and cap the length on a UTF-8
+/// boundary with an ellipsis. Copy still serves the full text.
+pub fn previewText(arena: std.mem.Allocator, full: []const u8, max_bytes: usize) []const u8 {
+    var out = arena.alloc(u8, @min(full.len, max_bytes) + "…".len) catch return full;
+    var n: usize = 0;
+    var in_ws = false;
+    var truncated = false;
+    for (full) |c| {
+        const ws = c == ' ' or c == '\t' or c == '\n' or c == '\r';
+        if (ws) {
+            in_ws = n > 0; // leading whitespace drops entirely
+            continue;
+        }
+        if (in_ws) {
+            if (n + 2 > max_bytes) {
+                truncated = true;
+                break;
+            }
+            out[n] = ' ';
+            n += 1;
+            in_ws = false;
+        }
+        if (n + 1 > max_bytes) {
+            truncated = true;
+            break;
+        }
+        out[n] = c;
+        n += 1;
+    }
+    if (truncated) {
+        // If the cut landed inside a multi-byte UTF-8 sequence, drop the
+        // incomplete tail (a COMPLETE trailing char is kept as-is).
+        var p = n;
+        while (p > 0 and (out[p - 1] & 0xC0) == 0x80) p -= 1; // scan continuations
+        if (p > 0 and out[p - 1] >= 0xC0) {
+            const lead = out[p - 1];
+            const expect: usize = if (lead >= 0xF0) 4 else if (lead >= 0xE0) 3 else 2;
+            if (n - (p - 1) != expect) n = p - 1; // incomplete — remove it
+        }
+        @memcpy(out[n .. n + "…".len], "…");
+        n += "…".len;
+    }
+    return out[0..n];
+}
+
 /// Bridge an owned entry into the borrowed view shape buildHistoryRows eats.
 /// The text/app slices point into the owned entry — valid for the frame.
 pub fn ownedToView(e: *const HistEntryOwned, arena: std.mem.Allocator, now_ms: i64) HistEntry {
@@ -313,7 +361,7 @@ pub fn ownedToView(e: *const HistEntryOwned, arena: std.mem.Allocator, now_ms: i
         .id = e.id,
         .group = historyGroupLabel(arena, e.ts_ms, now_ms),
         .time = clockLabel(arena, e.ts_ms),
-        .text = e.text.slice(),
+        .text = previewText(arena, e.text.slice(), 140),
         .app = e.app.slice(),
         .words = e.words,
         .engine = e.engine,
@@ -692,6 +740,29 @@ test "local day ordinal shifts by the zone offset" {
     try std.testing.expectEqual(@as(i64, 0), localDayOrdinal(ts_ms, 0));
     try std.testing.expectEqual(@as(i64, 1), localDayOrdinal(ts_ms, 2000));
     try std.testing.expectEqual(@as(i64, 0), localDayOrdinal(0, 0));
+}
+
+test "previewText: multi-line transcripts collapse to one bounded line" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // List-formatted dictation → single line, single spaces, no newlines.
+    const multi = "Three tasks today:\n\n- fix the bug\n- ship the app\n- write `injectFinal` docs";
+    const p = previewText(a, multi, 140);
+    try std.testing.expect(std.mem.indexOfScalar(u8, p, '\n') == null);
+    try std.testing.expectEqualStrings("Three tasks today: - fix the bug - ship the app - write `injectFinal` docs", p);
+
+    // Short text passes through untouched; long text truncates with an ellipsis.
+    try std.testing.expectEqualStrings("hi there", previewText(a, "hi   there", 140));
+    const long = previewText(a, "a" ** 200, 140);
+    try std.testing.expectEqual(@as(usize, 140 + "…".len), long.len);
+    try std.testing.expect(std.mem.endsWith(u8, long, "…"));
+
+    // Truncation never splits a multi-byte char (é = 2 bytes at the cut).
+    const utf8 = previewText(a, "ab\u{00E9}\u{00E9}", 3);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(utf8));
+    try std.testing.expect(std.mem.endsWith(u8, utf8, "…"));
 }
 
 test "ownedToView bridges an owned entry into a renderable row" {
