@@ -1462,7 +1462,8 @@ pub fn main(init: std.process.Init) !void {
         .init_fx = boot,
         .on_command = onCommand,
         .status_item = .{
-            .title = "SF",
+            .title = "SF", // fallback if the template icon fails to resolve
+            .icon_path = "assets/tray-icon.png", // 5-bar equalizer glyph (template: system tints it)
             .tooltip = "Shriflow",
             .items = &.{
                 .{ .id = 1, .label = "Start dictation", .command = "dictation.start" },
