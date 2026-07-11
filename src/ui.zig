@@ -82,7 +82,10 @@ pub const formatter_engines = [_]EngineId{ .vercel_gateway, .groq, .cerebras, .g
 /// Every provider that can hold an API key (the Keys list).
 pub const key_providers = [_]EngineId{ .groq, .openai, .mistral, .cerebras, .gemini, .vercel_gateway, .custom_compat };
 
-pub const ModelInfo = struct { id: []const u8, name: []const u8 };
+/// `meta` is the dropdown's second breath: speed tier + $/1M-token pricing
+/// ("fastest · $0.07 in / $0.30 out per 1M"). Shown in the menu items only —
+/// the closed select stays just the short name.
+pub const ModelInfo = struct { id: []const u8, name: []const u8, meta: []const u8 = "" };
 
 /// STT model ids offered per cloud engine (seed catalog).
 pub fn cloudModels(id: EngineId) []const ModelInfo {
@@ -104,9 +107,20 @@ pub fn cloudModels(id: EngineId) []const ModelInfo {
 
 pub fn formatterModels(id: EngineId) []const ModelInfo {
     return switch (id) {
+        // Gateway prices are provider LIST prices (zero markup), verified
+        // against vercel.com/ai-gateway/models July 2026. Curated for this
+        // job (short in/out, latency-king): small + fast first, one quality
+        // and one premium pick for the spread. Follow-on: pull live pricing
+        // from GET /v1/models/{creator}/{model}/endpoints instead.
         .vercel_gateway => &.{
-            .{ .id = "openai/gpt-oss-20b", .name = "GPT-OSS 20B (fast)" },
-            .{ .id = "openai/gpt-oss-120b", .name = "GPT-OSS 120B (quality)" },
+            .{ .id = "openai/gpt-oss-20b", .name = "GPT-OSS 20B", .meta = "fastest · $0.07 in / $0.30 out per 1M" },
+            .{ .id = "meta/llama-3.1-8b", .name = "Llama 3.1 8B", .meta = "fastest · small · $0.05 in / $0.08 out per 1M" },
+            .{ .id = "amazon/nova-micro", .name = "Nova Micro", .meta = "fast · tiny · $0.04 in / $0.14 out per 1M" },
+            .{ .id = "mistral/ministral-3b", .name = "Ministral 3B", .meta = "cheap · tiny · $0.10 in / $0.10 out per 1M" },
+            .{ .id = "google/gemini-2.5-flash-lite", .name = "Gemini 2.5 Flash Lite", .meta = "cheap · $0.10 in / $0.40 out per 1M" },
+            .{ .id = "alibaba/qwen-3-14b", .name = "Qwen3 14B", .meta = "balanced · $0.12 in / $0.24 out per 1M" },
+            .{ .id = "openai/gpt-oss-120b", .name = "GPT-OSS 120B", .meta = "quality · $0.15 in / $0.60 out per 1M" },
+            .{ .id = "anthropic/claude-haiku-4.5", .name = "Claude Haiku 4.5", .meta = "premium · $1.00 in / $5.00 out per 1M" },
         },
         .groq => &.{
             .{ .id = "llama-3.1-8b-instant", .name = "Llama 3.1 8B Instant" },
@@ -334,7 +348,15 @@ pub const ModelOption = struct { id: []const u8, name: []const u8, selected: boo
 
 pub fn modelOptions(catalog: []const ModelInfo, current: []const u8, arena: std.mem.Allocator) []const ModelOption {
     const out = arena.alloc(ModelOption, catalog.len) catch return &.{};
-    for (catalog, 0..) |m, i| out[i] = .{ .id = m.id, .name = m.name, .selected = std.mem.eql(u8, m.id, current) };
+    for (catalog, 0..) |m, i| {
+        // Menu rows carry the tier + pricing meta; the closed select (via
+        // modelName) stays just the short name.
+        const label = if (m.meta.len > 0)
+            std.fmt.allocPrint(arena, "{s}  —  {s}", .{ m.name, m.meta }) catch m.name
+        else
+            m.name;
+        out[i] = .{ .id = m.id, .name = label, .selected = std.mem.eql(u8, m.id, current) };
+    }
     return out;
 }
 
@@ -707,6 +729,26 @@ test "engine errors read as human sentences, never raw payloads" {
     );
     const rate = humanEngineError(.{ .kind = .rate_limited, .engine = .vercel_gateway }, &buf);
     try std.testing.expect(std.mem.indexOf(u8, rate, "rate limit") != null);
+}
+
+test "gateway formatter catalog: spread of small/fast models, pricing on every row" {
+    const cat = formatterModels(.vercel_gateway);
+    try std.testing.expect(cat.len >= 8);
+    // The default (Settings.formatter_model) must stay the catalog head —
+    // firstFormatterModel picks [0] when the provider changes.
+    try std.testing.expectEqualStrings("openai/gpt-oss-20b", cat[0].id);
+    for (cat) |m| {
+        try std.testing.expect(m.meta.len > 0); // every row carries tier + pricing
+        try std.testing.expect(std.mem.indexOf(u8, m.meta, "$") != null);
+        try std.testing.expect(std.mem.indexOf(u8, m.meta, "per 1M") != null);
+        try std.testing.expect(m.id.len <= 64); // fits contracts.Buf(64)
+    }
+    // The dropdown rows compose name + meta; the closed select stays short.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const opts = modelOptions(cat, "openai/gpt-oss-20b", arena_state.allocator());
+    try std.testing.expect(std.mem.indexOf(u8, opts[1].name, "$0.05 in / $0.08 out") != null);
+    try std.testing.expectEqualStrings("GPT-OSS 20B", modelName(cat, "openai/gpt-oss-20b"));
 }
 
 test "hud placement options mark the current choice" {
