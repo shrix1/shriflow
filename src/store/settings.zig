@@ -1,10 +1,12 @@
 //! Settings persistence (P2c). In-memory shape is contracts.Settings; on disk
 //! it's JSON at ~/Library/Application Support/Shriflow/settings.json.
 //!
-//! serialize/deserialize are pure (unit-tested here). The app performs the
-//! actual IO from update() via fx.writeFile/readFile (1 MiB cap is ample) and
-//! feeds the bytes here. Writes are atomic (tmp + rename) — see `writeAtomic`,
-//! used by the P3 wiring / any code holding an Io handle.
+//! serialize/deserialize are pure (unit-tested here). The app loads
+//! synchronously at boot (std.Io) and saves via fx.writeFile (1 MiB cap is
+//! ample) and feeds the bytes here. NOTE: fx.writeFile truncates in place —
+//! writes are NOT atomic (no tmp+rename/fsync); a crash mid-write can lose
+//! the file, which the defensive reader degrades to defaults. Atomic-write
+//! support is a documented follow-on.
 //!
 //! Deserialize is defensive: it parses to a std.json.Value and reads each
 //! field with a default fallback, so a settings file written by an older or

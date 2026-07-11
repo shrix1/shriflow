@@ -240,6 +240,39 @@ test "a recorded dictation renders a history row and updates stats" {
     try testing.expect(!anyText(tree.root, "No dictations yet"));
 }
 
+test "history stats stream over every line and the ring keeps the newest 200" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+
+    // 1300 lines — past the old 1024-row stats buffer that silently froze
+    // total_words, and past the 200-entry visible ring.
+    var jsonl: std.ArrayList(u8) = .empty;
+    for (0..1300) |i| {
+        const line = try std.fmt.allocPrint(
+            arena,
+            "{{\"ts_ms\":{d},\"duration_ms\":1000,\"words\":2,\"engine\":\"groq\",\"outcome\":\"injected\",\"app_bundle_id\":\"\",\"text\":\"line {d}\",\"raw_text\":\"\",\"spans\":[]}}\n",
+            .{ 1_752_240_000_000 + @as(i64, @intCast(i)) * 60_000, i },
+        );
+        try jsonl.appendSlice(arena, line);
+    }
+    main.buildHistory(&model, jsonl.items);
+
+    // Stats count ALL 1300 dictations (2 words each), not just the first 1024.
+    try testing.expectEqual(@as(u64, 2600), model.stats.total_words);
+    // The visible ring holds exactly the newest 200, newest rendered first.
+    try testing.expectEqual(@as(usize, 200), model.history_len);
+    const rows = model.historyRows(arena);
+    var newest_seen = false;
+    for (rows) |r| {
+        if (!r.is_header and std.mem.eql(u8, r.text, "line 1299")) newest_seen = true;
+        try testing.expect(!std.mem.eql(u8, r.text, "line 0")); // oldest evicted
+    }
+    try testing.expect(newest_seen);
+}
+
 test "the recording-indicator toggle changes hud placement" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

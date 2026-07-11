@@ -96,6 +96,11 @@ var g_history_path_buf: [1024]u8 = undefined;
 var g_history_path: []const u8 = "";
 var g_hist_bytes: [hist_bytes_cap]u8 = undefined;
 var g_hist_len: usize = 0;
+// A save issued while the previous same-key write is still running comes back
+// `.rejected` — the LATEST state isn't on disk. These flags re-issue it from
+// the 15 ms drive tick (bounded retry cadence; the model is already current).
+var g_settings_dirty = false;
+var g_history_dirty = false;
 
 // ------------------------------------------------------------------ model
 
@@ -433,10 +438,6 @@ pub const Model = struct {
         }
         return "";
     }
-    fn newestText(m: *const Model) []const u8 {
-        if (m.history_len == 0) return "";
-        return m.history[m.history_len - 1].text.slice();
-    }
     fn entryTs(m: *const Model, id: u32) ?i64 {
         for (m.history[0..m.history_len]) |*e| {
             if (e.id == id) return e.ts_ms;
@@ -620,29 +621,54 @@ fn hydrateKeychain(model: *Model) void {
 fn loadHistory(model: *Model) void {
     if (readWholeFile(g_history_path, &g_hist_bytes)) |bytes| {
         g_hist_len = bytes.len;
+        // A crash-torn file can end mid-line. The parser skips the torn tail,
+        // but the mirror must not KEEP it — the next append would memcpy a new
+        // record straight onto it, merging both into one malformed line.
+        // Truncate to the last complete line.
+        if (g_hist_len > 0 and g_hist_bytes[g_hist_len - 1] != '\n') {
+            g_hist_len = if (std.mem.lastIndexOfScalar(u8, g_hist_bytes[0..g_hist_len], '\n')) |nl| nl + 1 else 0;
+        }
     }
     buildHistory(model, g_hist_bytes[0..g_hist_len]);
 }
 
 /// Derive the visible ring + stats from JSONL bytes (the single source of
-/// truth). Malformed/torn lines are skipped. `pub` so tests can exercise the
-/// real render path without fx or a live session.
+/// truth). Malformed/torn lines are skipped. Stats STREAM over every line
+/// (no fixed row cap — a capped buffer silently froze total_words once the
+/// file outgrew it); the visible ring full-parses only the newest
+/// `history_cap` lines via a modulo slice-ring (no per-line shifting — the
+/// old evict-by-memmove cost O(n·cap) on the loop thread at paste time).
+/// `pub` so tests can exercise the real render path without fx or a session.
 pub fn buildHistory(model: *Model, jsonl: []const u8) void {
     model.history_len = 0;
-    var rows: [1024]session.history.Row = undefined;
-    var nrows: usize = 0;
+
+    // Pass 1 — stream every line's numeric row into the store's StatsBuilder
+    // and remember the newest `history_cap` line SLICES (into `jsonl`, stable
+    // for this call) for the display ring.
+    var sb = session.history.StatsBuilder{};
+    var tail: [history_cap][]const u8 = undefined;
+    var valid: usize = 0;
     var it = std.mem.splitScalar(u8, jsonl, '\n');
     while (it.next()) |line| {
-        const e = session.history.parseEntry(engine_gpa, line) orelse continue;
-        if (nrows < rows.len) {
-            rows[nrows] = e.row;
-            nrows += 1;
-        }
-        // Visible ring: keep the newest `history_cap` (evict the oldest).
-        if (model.history_len == history_cap) {
-            std.mem.copyForwards(ui.HistEntryOwned, model.history[0 .. history_cap - 1], model.history[1..history_cap]);
-            model.history_len -= 1;
-        }
+        const row = session.history.parseRow(engine_gpa, line) orelse continue;
+        sb.add(row);
+        tail[valid % history_cap] = line;
+        valid += 1;
+    }
+    // Pass 2 — day marking needs the final max_day (StatsBuilder contract).
+    it = std.mem.splitScalar(u8, jsonl, '\n');
+    while (it.next()) |line| {
+        const row = session.history.parseRow(engine_gpa, line) orelse continue;
+        sb.markDay(session.history.epochDay(row.ts_ms));
+    }
+    model.stats = sb.finalize();
+
+    // Visible ring — full-parse only the kept tail, oldest-first (un-rotate
+    // the modulo ring), ids keyed 1..n for this rebuild.
+    const keep = @min(valid, history_cap);
+    const first = valid - keep;
+    for (0..keep) |i| {
+        const e = session.history.parseEntry(engine_gpa, tail[(first + i) % history_cap]) orelse continue;
         model.history[model.history_len] = .{
             .id = @intCast(model.history_len + 1),
             .ts_ms = e.row.ts_ms,
@@ -653,9 +679,6 @@ pub fn buildHistory(model: *Model, jsonl: []const u8) void {
         };
         model.history_len += 1;
     }
-    // Re-key sequentially so row ids are unique + stable within a frame.
-    for (model.history[0..model.history_len], 0..) |*e, i| e.id = @intCast(i + 1);
-    model.stats = session.history.computeStats(rows[0..nrows]);
 }
 
 /// Append one dictation as a JSONL line to the byte mirror (evicting whole
@@ -689,6 +712,33 @@ fn appendHistoryLine() void {
     @memcpy(g_hist_bytes[g_hist_len .. g_hist_len + line.len], line);
     g_hist_bytes[g_hist_len + line.len] = '\n';
     g_hist_len += needed;
+}
+
+/// Copy a history row's FULL transcript. The visible ring holds a 1024-byte
+/// display copy (a max-length dictation exceeds it), so serve the untruncated
+/// `text` from the row's JSONL line; the ring copy is the fallback. Safe to
+/// pass the parser-owned slice: writeClipboard memcpys the text at call time.
+fn copyEntryFull(model: *Model, fx: *Effects, id: u32) void {
+    if (model.entryTs(id)) |ts| {
+        var it = std.mem.splitScalar(u8, g_hist_bytes[0..g_hist_len], '\n');
+        while (it.next()) |line| {
+            const row = session.history.parseRow(engine_gpa, line) orelse continue;
+            if (row.ts_ms != ts) continue;
+            if (std.json.parseFromSlice(std.json.Value, engine_gpa, line, .{}) catch null) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (parsed.value.object.get("text")) |v| {
+                        if (v == .string) {
+                            fx.writeClipboard(.{ .key = clip_key, .text = v.string, .on_result = Effects.clipboardMsg(.clip) });
+                            return;
+                        }
+                    }
+                }
+            }
+            break; // matching line found but unreadable — fall back
+        }
+    }
+    fx.writeClipboard(.{ .key = clip_key, .text = model.entryText(id), .on_result = Effects.clipboardMsg(.clip) });
 }
 
 /// Remove the JSONL line whose ts_ms matches `ts` from the byte mirror
@@ -804,6 +854,15 @@ fn drive(model: *Model, fx: *Effects) void {
     if (g_hud_hide_at_ms != 0 and native_sdk.monotonicMs() >= g_hud_hide_at_ms) {
         g_hud_hide_at_ms = 0;
         if (!sessionActive(model) and model.session_state != .card) g_platform.cmd(.{ .hud = .hidden });
+    }
+    // Flush saves that were rejected for racing an in-flight same-key write.
+    if (g_settings_dirty) {
+        g_settings_dirty = false;
+        persistSettings(model, fx);
+    }
+    if (g_history_dirty) {
+        g_history_dirty = false;
+        persistHistory(fx);
     }
 }
 
@@ -1207,15 +1266,26 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             const draft = model.key_draft.text();
             if (draft.len > 0) {
                 const idx = ui.providerIndex(model.key_edit);
-                const tail = draft[draft.len - @min(draft.len, 4) ..];
-                model.key_states[idx] = .{ .saved = true, .last4 = contracts.Buf(4).init(tail), .test_state = .idle };
-                // Cache for this session's requests AND persist to the
-                // Keychain (hydrateKeychain restores both at next boot).
-                g_keys[idx] = contracts.Buf(256).init(draft);
+                // Persist to the Keychain FIRST — the UI only claims "saved"
+                // when it actually is (a failed write showed "•••• saved",
+                // then the key silently vanished on relaunch). The key is
+                // still cached for THIS session either way; a failure shows
+                // as unsaved + a failed test chip so the user knows.
+                var persisted = true;
                 if (!@import("builtin").is_test) {
                     const store = session.keys.Store(session.platform.keychain.Runtime){ .runtime = &g_keychain };
-                    store.set(model.key_edit, draft) catch std.log.warn("keychain save failed for {s}", .{@tagName(model.key_edit)});
+                    store.set(model.key_edit, draft) catch {
+                        persisted = false;
+                        std.log.warn("keychain save failed for {s}", .{@tagName(model.key_edit)});
+                    };
                 }
+                const tail = draft[draft.len - @min(draft.len, 4) ..];
+                g_keys[idx] = contracts.Buf(256).init(draft);
+                model.key_states[idx] = .{
+                    .saved = persisted,
+                    .last4 = contracts.Buf(4).init(tail),
+                    .test_state = if (persisted) .idle else .fail,
+                };
                 model.key_draft.clear();
             }
         },
@@ -1237,11 +1307,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         .cancel_capture => model.capturing = .none,
 
         // ---- history row actions ----
-        .copy_entry => |id| fx.writeClipboard(.{
-            .key = clip_key,
-            .text = model.entryText(id),
-            .on_result = Effects.clipboardMsg(.clip),
-        }),
+        .copy_entry => |id| copyEntryFull(model, fx, id),
         .delete_entry => |id| {
             // Delete = remove the line from the mirror, rebuild, flush — the
             // display and the file can never disagree.
@@ -1290,9 +1356,19 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         // delivery; the poll drain routes through handleEngine's hoisted arm).
         .download => |ev| applyDownload(model, ev),
         // Persistence save terminals: nothing to fold back into the model
-        // (the model already changed before the write) — just surface failures.
-        .file_io => |res| if (res.outcome != .ok)
-            std.log.warn("persist write failed (key {d}): {t}", .{ res.key, res.outcome }),
+        // (the model already changed before the write). `.rejected` = a save
+        // raced the previous same-key write → mark dirty so drive() re-issues
+        // it (never retry .io_failed here: a full disk would spin). Everything
+        // else non-ok is surfaced.
+        .file_io => |res| switch (res.outcome) {
+            .ok => {},
+            .rejected => if (res.key == settings_file_key) {
+                g_settings_dirty = true;
+            } else if (res.key == history_file_key) {
+                g_history_dirty = true;
+            },
+            else => std.log.warn("persist write failed (key {d}): {t}", .{ res.key, res.outcome }),
+        },
         .stt, .fmt, .fmt_fetch, .fmt_line, .clip => {},
     }
 }
