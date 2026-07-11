@@ -28,6 +28,7 @@ pub const steps = [_]Step{
     .{ .name = "set_dictation_binding Fn", .cmd = .{ .set_dictation_binding = .{ .kind = .fn_key } } },
     .{ .name = "set_paste_last_binding ⌥⇧V", .cmd = .{ .set_paste_last_binding = .{ .kind = .chord, .key_code = 9, .opt = true, .shift = true } } },
     .{ .name = "set_hud_placement auto", .cmd = .{ .set_hud_placement = .auto } },
+    .{ .name = "play_sound pop", .cmd = .{ .play_sound = .pop } },
     .{ .name = "capture_next_binding", .cmd = .capture_next_binding },
     .{ .name = "probe_focus", .cmd = .probe_focus },
     .{ .name = "hud recording", .cmd = .{ .hud = .recording } },

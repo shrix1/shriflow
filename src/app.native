@@ -320,6 +320,17 @@
                   </for>
                 </toggle-group>
               </row>
+              <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
+                <column grow="1" gap="2">
+                  <text>Dictation sounds</text>
+                  <text foreground="text_muted">Subtle blips when recording starts and stops. Picking one previews it.</text>
+                </column>
+                <toggle-group gap="4" label="Dictation sounds">
+                  <for each="soundThemeOptions" key="name" as="o">
+                    <toggle-button selected="{o.selected}" on-toggle="set_dictation_sound:{o.id}">{o.name}</toggle-button>
+                  </for>
+                </toggle-group>
+              </row>
               <row gap="12" padding="8">
                 <button variant="destructive" icon="trash" on-press="clear_history">Clear history</button>
                 <button variant="ghost" on-press="open_onboarding">Re-run setup</button>

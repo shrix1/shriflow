@@ -64,7 +64,8 @@ refresh; click "$(id_of button 'Behavior')"
 # Realtime was removed by request — the app is batch-only now. The recording
 # indicator placement (Auto|Notch|Bottom) lives here too.
 native automate assert 'Launch at login' 'Save history' 'Clear history' \
-  'Recording indicator' 'role=button name="Auto"' 'role=button name="Notch"' 'role=button name="Bottom"'
+  'Recording indicator' 'role=button name="Auto"' 'role=button name="Notch"' 'role=button name="Bottom"' \
+  'Dictation sounds' 'role=button name="Off"' 'role=button name="Pop"' 'role=button name="Glass"'
 native automate assert --absent 'Realtime dictation'
 refresh; click "$(id_of button 'Keybinds')"
 native automate assert 'Dictation key' 'Fn / Globe' 'Option Shift V' 'name="Record"'

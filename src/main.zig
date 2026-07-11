@@ -140,6 +140,7 @@ pub const Msg = union(enum) {
     toggle_history,
     toggle_offline_fallback,
     set_hud_placement: contracts.HudPlacement,
+    set_dictation_sound: contracts.SoundTheme,
     clear_history,
 
     // --- API keys ---
@@ -429,6 +430,11 @@ pub const Model = struct {
     // -------- behavior: recording indicator placement --------
     pub fn hudPlacementOptions(m: *const Model, arena: std.mem.Allocator) []const ui.HudPlacementOption {
         return ui.hudPlacementOptions(m.settings.hud_placement, arena);
+    }
+
+    // -------- behavior: dictation sound feedback --------
+    pub fn soundThemeOptions(m: *const Model, arena: std.mem.Allocator) []const ui.SoundThemeOption {
+        return ui.soundThemeOptions(m.settings.dictation_sound, arena);
     }
 
     // -------- helpers used by update --------
@@ -888,6 +894,18 @@ fn sessionActive(model: *const Model) bool {
     };
 }
 
+// Subtle sound feedback: a start blip when recording begins, a softer stop
+// blip when it ends (finish OR cancel — both are "dictation over" by ear).
+// The theme (Off/Pop/Tink/Glass) lives in Settings → Behavior.
+fn playStartSound(model: *const Model) void {
+    if (@import("builtin").is_test) return;
+    if (ui.soundStart(model.settings.dictation_sound)) |s| g_platform.cmd(.{ .play_sound = s });
+}
+fn playStopSound(model: *const Model) void {
+    if (@import("builtin").is_test) return;
+    if (ui.soundStop(model.settings.dictation_sound)) |s| g_platform.cmd(.{ .play_sound = s });
+}
+
 // ------------------------------------------------------- platform events
 
 fn handlePlatform(model: *Model, fx: *Effects, ev: contracts.PlatformEvent) void {
@@ -964,6 +982,7 @@ fn beginRecording(model: *Model) void {
     model.session_state = .recording;
     g_platform.cmd(.start_mic);
     g_platform.cmd(.{ .hud = .recording });
+    playStartSound(model);
 }
 
 /// Key-up / tap-stop / ✓: stop the mic but keep the session in `.recording`
@@ -972,6 +991,7 @@ fn beginRecording(model: *Model) void {
 fn requestFinish(model: *Model) void {
     if (model.session_state != .recording) return;
     g_platform.cmd(.stop_mic);
+    playStopSound(model); // feedback on RELEASE, not after the grace window
     g_finish_at_ms = native_sdk.monotonicMs() + finish_grace_ms;
 }
 
@@ -989,6 +1009,10 @@ fn finalizeRecording(model: *Model) void {
 }
 
 fn cancelSession(model: *Model) void {
+    // Stop blip only when cancel is what ENDS the recording — a stray Esc
+    // while idle stays silent, and a cancel after key-release (grace window /
+    // mid-pipeline) already blipped at requestFinish.
+    if (model.session_state == .recording and g_finish_at_ms == 0) playStopSound(model);
     g_session.seq +%= 1; // invalidate any in-flight async result
     g_finish_at_ms = 0; // abort a pending grace-finalize
     model.session_state = .idle;
@@ -1247,6 +1271,11 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         .set_hud_placement => |p| {
             model.settings.hud_placement = p;
             g_platform.cmd(.{ .set_hud_placement = p }); // live re-anchor if showing
+            persistSettings(model, fx);
+        },
+        .set_dictation_sound => |t| {
+            model.settings.dictation_sound = t;
+            playStartSound(model); // audible preview of the picked theme (Off = silent)
             persistSettings(model, fx);
         },
         .clear_history => {

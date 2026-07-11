@@ -357,6 +357,47 @@ pub fn hudPlacementOptions(current: contracts.HudPlacement, arena: std.mem.Alloc
     return out;
 }
 
+/// Settings → Behavior "Dictation sounds": each theme pairs a start blip with
+/// a lower/softer stop blip so on/off read differently by ear. All are macOS
+/// system sounds, played subtly (sound.zig's feedback_volume).
+pub const SoundThemeOption = struct { id: contracts.SoundTheme, name: []const u8, selected: bool };
+
+pub fn soundThemeName(t: contracts.SoundTheme) []const u8 {
+    return switch (t) {
+        .off => "Off",
+        .pop => "Pop",
+        .tink => "Tink",
+        .glass => "Glass",
+    };
+}
+
+/// The sound that marks recording START for a theme (null = silent).
+pub fn soundStart(t: contracts.SoundTheme) ?contracts.SoundId {
+    return switch (t) {
+        .off => null,
+        .pop => .pop,
+        .tink => .tink,
+        .glass => .glass,
+    };
+}
+
+/// The sound that marks recording END (finish or cancel) for a theme.
+pub fn soundStop(t: contracts.SoundTheme) ?contracts.SoundId {
+    return switch (t) {
+        .off => null,
+        .pop => .bottle,
+        .tink => .blow,
+        .glass => .purr,
+    };
+}
+
+pub fn soundThemeOptions(current: contracts.SoundTheme, arena: std.mem.Allocator) []const SoundThemeOption {
+    const all = [_]contracts.SoundTheme{ .off, .pop, .tink, .glass };
+    const out = arena.alloc(SoundThemeOption, all.len) catch return &.{};
+    for (all, 0..) |t, i| out[i] = .{ .id = t, .name = soundThemeName(t), .selected = t == current };
+    return out;
+}
+
 // (The separate on-device chip picker was merged into `localDlRows` — the model
 // list now carries both selection and install state, so there's one source of
 // truth instead of a picker + a manager showing the same three models.)

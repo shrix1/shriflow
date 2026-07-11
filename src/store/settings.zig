@@ -60,6 +60,7 @@ const Dto = struct {
     history_enabled: bool,
     onboarding_done: bool,
     hud_placement: []const u8,
+    dictation_sound: []const u8,
 };
 
 fn bindingDto(b: Binding) BindingDto {
@@ -85,6 +86,7 @@ pub fn serialize(alloc: std.mem.Allocator, s: *const Settings) ![]u8 {
         .history_enabled = s.history_enabled,
         .onboarding_done = s.onboarding_done,
         .hud_placement = @tagName(s.hud_placement),
+        .dictation_sound = @tagName(s.dictation_sound),
     };
     return std.json.Stringify.valueAlloc(alloc, dto, .{ .whitespace = .indent_2 });
 }
@@ -175,6 +177,7 @@ pub fn deserialize(alloc: std.mem.Allocator, bytes: []const u8) Settings {
     def.history_enabled = boolField(o, "history_enabled", def.history_enabled);
     def.onboarding_done = boolField(o, "onboarding_done", def.onboarding_done);
     def.hud_placement = enumField(contracts.HudPlacement, o, "hud_placement", def.hud_placement);
+    def.dictation_sound = enumField(contracts.SoundTheme, o, "dictation_sound", def.dictation_sound);
     return def;
 }
 
@@ -208,6 +211,7 @@ test "roundtrip preserves every field" {
     s.language = contracts.Buf(8).init("en");
     s.onboarding_done = true;
     s.hud_placement = .bottom;
+    s.dictation_sound = .glass;
 
     const bytes = try serialize(a, &s);
     defer a.free(bytes);
@@ -223,12 +227,14 @@ test "roundtrip preserves every field" {
     try std.testing.expectEqualStrings("en", back.language.slice());
     try std.testing.expect(back.onboarding_done);
     try std.testing.expectEqual(contracts.HudPlacement.bottom, back.hud_placement);
+    try std.testing.expectEqual(contracts.SoundTheme.glass, back.dictation_sound);
 }
 
-test "a settings file predating hud_placement defaults to auto" {
+test "a settings file predating hud_placement/dictation_sound gets defaults" {
     const a = std.testing.allocator;
     const old = deserialize(a, "{\"cloud_engine\":\"openai\"}");
     try std.testing.expectEqual(contracts.HudPlacement.auto, old.hud_placement);
+    try std.testing.expectEqual(contracts.SoundTheme.pop, old.dictation_sound);
 }
 
 test "corrupt or partial json degrades to defaults" {

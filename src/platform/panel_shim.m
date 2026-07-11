@@ -181,6 +181,23 @@ size_t shriflow_frontmost_app_name(char *buf, size_t cap) {
     }
 }
 
+// ==================================================== sound feedback
+// Short system sounds for dictation start/stop, played quietly. Ids mirror
+// contracts.SoundId / sound.zig. NSSound soundNamed returns a shared cached
+// instance; re-playing restarts it (fine for sub-second feedback blips).
+// Main-thread only (called from Platform.cmd on the loop thread).
+
+static NSString *const kShriflowSoundNames[] = { @"Pop", @"Bottle", @"Tink", @"Blow", @"Glass", @"Purr" };
+
+void shriflow_play_sound(int id, double volume) {
+    if (id < 0 || id >= (int)(sizeof(kShriflowSoundNames) / sizeof(kShriflowSoundNames[0]))) return;
+    NSSound *s = [NSSound soundNamed:kShriflowSoundNames[id]];
+    if (s == nil) return; // sound missing on this system — silently skip
+    [s stop]; // restart if the previous blip is still tailing off
+    s.volume = (float)volume;
+    [s play];
+}
+
 // ==================================================== keychain (API keys)
 // Generic-password items, service = contracts.keychain_service. Flat C entry
 // points; src/platform/keychain.zig wraps them into the duck-typed Runtime

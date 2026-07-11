@@ -291,6 +291,30 @@ test "the recording-indicator toggle changes hud placement" {
     try testing.expectEqual(contracts.HudPlacement.notch, model.settings.hud_placement);
 }
 
+test "the dictation-sound toggle picks a theme (and Off silences it)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .settings;
+    model.settings_section = .behavior;
+    try testing.expectEqual(contracts.SoundTheme.pop, model.settings.dictation_sound); // subtle default ON
+
+    var tree = try buildTree(arena, &model);
+    const glass = try expectByText(tree.root, .toggle_button, "Glass");
+    dispatch(&model, tree.msgFor(glass.id, .toggle).?);
+    try testing.expectEqual(contracts.SoundTheme.glass, model.settings.dictation_sound);
+
+    tree = try buildTree(arena, &model);
+    const off = try expectByText(tree.root, .toggle_button, "Off");
+    dispatch(&model, tree.msgFor(off.id, .toggle).?);
+    try testing.expectEqual(contracts.SoundTheme.off, model.settings.dictation_sound);
+    // Off maps to no sounds at all — the pure seam the play hooks consult.
+    try testing.expect(ui.soundStart(.off) == null);
+    try testing.expect(ui.soundStop(.off) == null);
+}
+
 test "a behavior switch dispatches its toggle" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

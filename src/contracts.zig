@@ -341,6 +341,7 @@ pub const PlatformCmd = union(enum) {
     set_dictation_binding: Binding,
     set_paste_last_binding: Binding,
     set_hud_placement: HudPlacement, // Settings → Behavior; resolved per show
+    play_sound: SoundId, // subtle dictation start/stop feedback
     capture_next_binding, // settings recorder: next chord → .binding_captured
     hud: HudState,
     check_permissions, // replies with three .permission events
@@ -428,6 +429,7 @@ pub const Settings = struct {
     history_enabled: bool = true,
     onboarding_done: bool = false,
     hud_placement: HudPlacement = .auto,
+    dictation_sound: SoundTheme = .pop,
 };
 
 /// Where the recording HUD lives. `.auto` = the notch overlay when dictating
@@ -436,6 +438,16 @@ pub const Settings = struct {
 /// always uses the bottom pill. Placement never leaks into HudState — the
 /// platform layer resolves it per show.
 pub const HudPlacement = enum { auto, notch, bottom };
+
+/// Dictation sound feedback theme (Settings → Behavior). Each theme is a
+/// curated (start, stop) pair of macOS system sounds played subtly (low
+/// volume) when recording begins/ends; `.off` silences both. The theme →
+/// concrete-sound mapping lives in ui.zig; the shim only knows SoundId.
+pub const SoundTheme = enum { off, pop, tink, glass };
+
+/// One concrete system sound the platform can play (maps to a name in
+/// /System/Library/Sounds inside the shim).
+pub const SoundId = enum { pop, bottle, tink, blow, glass, purr };
 
 // ------------------------------------------------------------------ history
 

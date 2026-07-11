@@ -175,6 +175,19 @@ the live `audio_level` (RMS @ ~30 Hz).
       actually closes** (orders out) — regression: the handler set state to idle
       but never issued `.hud = .hidden`, so the ✕ appeared dead.
 
+### Sound feedback (audible only — no automation)
+Settings → Behavior → "Dictation sounds" (Off | Pop | Tink | Glass; default
+Pop). Each theme = a start blip + a softer stop blip (macOS system sounds at
+30% volume via NSSound: Pop→Bottle, Tink→Blow, Glass→Purr).
+- [ ] Start of recording plays the theme's start blip; key-release plays the
+      stop blip IMMEDIATELY (not after the 90 ms tail-grace).
+- [ ] Esc mid-recording plays the stop blip once; Esc while idle is silent;
+      cancelling during the grace window does NOT double-blip.
+- [ ] Picking a theme in Settings previews its start sound; Off previews
+      nothing and silences both ends.
+- [ ] Subtlety check: blips are clearly quieter than system alerts and don't
+      audibly bleed into the transcription.
+
 ### Lifecycle
 - [ ] `set_accessory_mode(true)` hides the Dock icon; `(false)` shows it.
 - [ ] `quit_app` terminates cleanly (event-tap thread + mic torn down).
