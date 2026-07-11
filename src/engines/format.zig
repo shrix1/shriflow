@@ -12,8 +12,8 @@ pub const openai_compat = @import("format_openai_compat.zig");
 /// null only for ids that can't format (STT-only engines). P2a implements.
 pub fn formatterFor(gpa: std.mem.Allocator, id: contracts.EngineId) ?contracts.Formatter {
     return switch (id) {
-        .groq, .cerebras, .gemini, .openai, .mistral, .custom_compat => openai_compat.formatter(gpa, id),
-        .elevenlabs, .deepgram, .whispercpp => null,
+        .vercel_gateway, .groq, .cerebras, .gemini, .openai, .mistral, .custom_compat => openai_compat.formatter(gpa, id),
+        .whispercpp => null,
     };
 }
 

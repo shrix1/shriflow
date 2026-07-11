@@ -14,8 +14,6 @@ const native_sdk = @import("native_sdk");
 const contracts = @import("../contracts.zig");
 const net_http = @import("net_http.zig");
 const stt_openai = @import("stt_openai_compat.zig");
-const stt_deepgram = @import("stt_deepgram.zig");
-const stt_elevenlabs = @import("stt_elevenlabs.zig");
 const format_oai = @import("format_openai_compat.zig");
 
 const SttOpts = contracts.SttOpts;
@@ -38,8 +36,6 @@ pub fn probeSttKey(scratch: std.mem.Allocator, engine: EngineId, key: []const u8
     };
     return switch (engine) {
         .groq, .openai, .mistral, .custom_compat => stt_openai.testKey(scratch, opts, transport),
-        .deepgram => stt_deepgram.testKey(scratch, opts, transport),
-        .elevenlabs => stt_elevenlabs.testKey(scratch, opts, transport),
         else => .error_other,
     };
 }
@@ -68,7 +64,6 @@ const CaptureSink = struct {
         switch (event) {
             .done => |d| self.text = d.text,
             .err => |e| self.err = e,
-            .partial => {},
         }
     }
 };
@@ -159,7 +154,7 @@ test "test-key dispatcher routes every provider" {
     // A non-empty base_url satisfies custom_compat and harmlessly overrides the
     // others' defaults (the mock answers 200 regardless of URL).
     const base = "https://api.test/v1";
-    inline for (.{ .groq, .openai, .mistral, .custom_compat, .deepgram, .elevenlabs }) |e| {
+    inline for (.{ .groq, .openai, .mistral, .custom_compat }) |e| {
         try testing.expectEqual(net_http.TestKeyOutcome.ok, probeSttKey(arena.allocator(), e, "k", base, ok.t()));
     }
     try testing.expectEqual(net_http.TestKeyOutcome.ok, probeFormatKey(arena.allocator(), .cerebras, "k", "", ok.t()));
@@ -175,6 +170,43 @@ test "live Groq latency fixture (gated: SHRIFLOW_LIVE_STT + GROQ_API_KEY)" {
     const key_z = std.c.getenv("GROQ_API_KEY") orelse return error.SkipZigTest;
     const key = std.mem.span(key_z);
     try runGroqLatency(testing.allocator, key, key);
+}
+
+// The default formatter is the Vercel AI Gateway (openai/gpt-oss-20b). This makes
+// a REAL cleanup call against it, printing latency vs the §0 format budget.
+//   SHRIFLOW_LIVE_FMT=1 AI_GATEWAY_API_KEY=... zig build test
+test "live Vercel AI Gateway formatter (gated: SHRIFLOW_LIVE_FMT + AI_GATEWAY_API_KEY)" {
+    if (std.c.getenv("SHRIFLOW_LIVE_FMT") == null) return error.SkipZigTest;
+    const key_z = std.c.getenv("AI_GATEWAY_API_KEY") orelse return error.SkipZigTest;
+    const key = std.mem.span(key_z);
+    const transport = net_http.sharedTransport() orelse return error.NoTransport;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const fctx = contracts.FormatCtx{
+        .engine = .vercel_gateway,
+        .model = contracts.Buf(64).init("openai/gpt-oss-20b"),
+        .api_key = contracts.Buf(256).init(key),
+    };
+    const t0 = native_sdk.monotonicMs();
+    const result = format_oai.runCore(a, "um so like clean up this dictated sentence for me okay", &fctx, transport);
+    const dt = native_sdk.monotonicMs() - t0;
+    switch (result) {
+        .ok => |cleaned| std.debug.print(
+            \\
+            \\── Shriflow Vercel AI Gateway formatter (openai/gpt-oss-20b) ──
+            \\  latency: {d} ms   [§0 format budget 250–350]
+            \\  cleaned: "{s}"
+            \\──────────────────────────────────────────────────────────────
+            \\
+        , .{ dt, cleaned }),
+        .err => |e| {
+            std.debug.print("[fixture] Gateway formatter failed: {t} status={d}\n", .{ e.kind, e.http_status });
+            return error.FormatFailed;
+        },
+    }
 }
 
 // ---------------------------------------------------- fake-executor fx path

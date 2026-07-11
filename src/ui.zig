@@ -1,8 +1,9 @@
-//! P4 UI support: helper enums, seed/fake data, derived view-row builders, and
-//! the cream "paper" design tokens. main.zig owns Model/Msg/update (markup binds
-//! Model decls only), so the Model methods the markup binds live there and
-//! delegate to the pure builders here. Everything is fake/seed data — P3 wires
-//! the real store + engines + platform through the same Msg tags.
+//! P4 UI support: helper enums, derived view-row builders, and the cream
+//! "paper" design tokens. main.zig owns Model/Msg/update (markup binds Model
+//! decls only), so the Model methods the markup binds live there and delegate
+//! to the pure builders here. History/stats/downloads render from the real
+//! store + engines + platform through the Msg tags; the only synthetic data
+//! left is the `seed_history` fixture this file's tests build on.
 
 const std = @import("std");
 const native_sdk = @import("native_sdk");
@@ -29,7 +30,6 @@ pub const Picker = enum {
     none,
     cloud_engine,
     cloud_model,
-    realtime_engine,
     formatter_engine,
     formatter_model,
 };
@@ -51,12 +51,11 @@ pub fn engineName(id: EngineId) []const u8 {
         .groq => "Groq",
         .openai => "OpenAI",
         .mistral => "Mistral",
-        .elevenlabs => "ElevenLabs",
-        .deepgram => "Deepgram",
         .custom_compat => "Custom (OpenAI-compatible)",
         .whispercpp => "Whisper (local)",
         .cerebras => "Cerebras",
         .gemini => "Gemini",
+        .vercel_gateway => "Vercel AI Gateway",
     };
 }
 
@@ -65,6 +64,7 @@ pub fn engineShort(id: EngineId) []const u8 {
     return switch (id) {
         .whispercpp => "Whisper",
         .custom_compat => "Custom",
+        .vercel_gateway => "Gateway",
         else => engineName(id),
     };
 }
@@ -75,13 +75,12 @@ pub fn engineShort(id: EngineId) []const u8 {
 // `custom_compat` is intentionally NOT offered here: Settings has no base-URL
 // field to configure it, so selecting it could only fail. It stays a valid
 // EngineId (usable once a base-URL setting lands) and keeps a key slot.
-pub const cloud_engines = [_]EngineId{ .groq, .openai, .mistral, .elevenlabs, .deepgram };
-/// Streaming engines for realtime mode.
-pub const realtime_engines = [_]EngineId{ .deepgram, .elevenlabs, .openai };
-/// Cleanup-LLM providers.
-pub const formatter_engines = [_]EngineId{ .groq, .cerebras, .gemini };
+pub const cloud_engines = [_]EngineId{ .groq, .openai, .mistral };
+/// Cleanup-LLM providers. Vercel AI Gateway is the default (one key, gpt-oss
+/// auto-routed to Cerebras/Groq with fallback); Groq is the one-key alt.
+pub const formatter_engines = [_]EngineId{ .vercel_gateway, .groq, .cerebras, .gemini };
 /// Every provider that can hold an API key (the Keys list).
-pub const key_providers = [_]EngineId{ .groq, .deepgram, .openai, .mistral, .elevenlabs, .cerebras, .gemini, .custom_compat };
+pub const key_providers = [_]EngineId{ .groq, .openai, .mistral, .cerebras, .gemini, .vercel_gateway, .custom_compat };
 
 pub const ModelInfo = struct { id: []const u8, name: []const u8 };
 
@@ -98,33 +97,26 @@ pub fn cloudModels(id: EngineId) []const ModelInfo {
             .{ .id = "whisper-1", .name = "Whisper v1" },
         },
         .mistral => &.{.{ .id = "voxtral-mini-transcribe-2", .name = "Voxtral Mini Transcribe 2" }},
-        .elevenlabs => &.{.{ .id = "scribe_v1", .name = "Scribe v1" }},
-        .deepgram => &.{
-            .{ .id = "nova-3", .name = "Nova-3" },
-            .{ .id = "flux-general-en", .name = "Flux (end-of-turn)" },
-        },
         .custom_compat => &.{.{ .id = "custom", .name = "Custom model" }},
-        else => &.{},
-    };
-}
-
-pub fn realtimeModels(id: EngineId) []const ModelInfo {
-    return switch (id) {
-        .deepgram => &.{.{ .id = "nova-3", .name = "Nova-3" }},
-        .elevenlabs => &.{.{ .id = "scribe_v2_realtime", .name = "Scribe v2 Realtime" }},
-        .openai => &.{.{ .id = "gpt-4o-transcribe", .name = "GPT-4o Transcribe" }},
         else => &.{},
     };
 }
 
 pub fn formatterModels(id: EngineId) []const ModelInfo {
     return switch (id) {
+        .vercel_gateway => &.{
+            .{ .id = "openai/gpt-oss-20b", .name = "GPT-OSS 20B (fast)" },
+            .{ .id = "openai/gpt-oss-120b", .name = "GPT-OSS 120B (quality)" },
+        },
         .groq => &.{
             .{ .id = "llama-3.1-8b-instant", .name = "Llama 3.1 8B Instant" },
             .{ .id = "gpt-oss-20b", .name = "GPT-OSS 20B" },
         },
         .cerebras => &.{.{ .id = "gpt-oss-120b", .name = "GPT-OSS 120B" }},
-        .gemini => &.{.{ .id = "gemini-2.5-flash-lite", .name = "Gemini 2.5 Flash-Lite" }},
+        .gemini => &.{
+            .{ .id = "gemini-3.1-flash-lite", .name = "Gemini 3.1 Flash-Lite" },
+            .{ .id = "gemini-2.5-flash-lite", .name = "Gemini 2.5 Flash-Lite" },
+        },
         .custom_compat => &.{.{ .id = "custom", .name = "Custom model" }},
         else => &.{},
     };
@@ -156,9 +148,11 @@ pub fn localModelName(id: []const u8) []const u8 {
     return id;
 }
 
-// --------------------------------------------------------- seed history
+// ------------------------------------------------------------ history rows
 
-pub const SeedEntry = struct {
+/// One dictation the main-window history list renders. The live app fills these
+/// from the history store; a fresh install has none ("No dictations yet").
+pub const HistEntry = struct {
     id: u32,
     group: []const u8, // day-group header label ("Today", "Yesterday", "July 6")
     time: []const u8,
@@ -167,16 +161,6 @@ pub const SeedEntry = struct {
     words: u32,
     engine: EngineId,
     deleted: bool = false,
-};
-
-pub const seed_history = [_]SeedEntry{
-    .{ .id = 1, .group = "Today", .time = "2:45 PM", .text = "Let's ship the cream theme today and wire up the stat rail.", .app = "Chrome", .words = 11, .engine = .groq },
-    .{ .id = 2, .group = "Today", .time = "1:12 PM", .text = "Reminder to review the pull request before the standup.", .app = "Slack", .words = 9, .engine = .groq },
-    .{ .id = 3, .group = "Today", .time = "10:03 AM", .text = "Draft the release notes for version zero point one.", .app = "Notes", .words = 9, .engine = .whispercpp },
-    .{ .id = 4, .group = "Yesterday", .time = "6:30 PM", .text = "The onboarding flow needs three permission steps.", .app = "Cursor", .words = 7, .engine = .groq },
-    .{ .id = 5, .group = "Yesterday", .time = "4:15 PM", .text = "Move the settings window into a secondary panel.", .app = "Mail", .words = 8, .engine = .deepgram },
-    .{ .id = 6, .group = "July 6", .time = "9:00 AM", .text = "Kick off the platform integration work this week.", .app = "Chrome", .words = 8, .engine = .groq },
-    .{ .id = 7, .group = "July 6", .time = "8:41 AM", .text = "Buy oat milk and coffee filters on the way home.", .app = "Notes", .words = 10, .engine = .whispercpp },
 };
 
 /// One rendered history row: either a day-group header or an entry. The
@@ -193,7 +177,7 @@ pub const HistRow = struct {
 
 /// Build the flat interleaved header+entry list from the (non-deleted) seed
 /// entries, inserting a header row whenever the day-group changes.
-pub fn buildHistoryRows(entries: []const SeedEntry, arena: std.mem.Allocator) []const HistRow {
+pub fn buildHistoryRows(entries: []const HistEntry, arena: std.mem.Allocator) []const HistRow {
     var rows: std.ArrayList(HistRow) = .empty;
     var last_group: []const u8 = "";
     var key: u32 = 1;
@@ -218,7 +202,7 @@ pub fn buildHistoryRows(entries: []const SeedEntry, arena: std.mem.Allocator) []
     return rows.toOwnedSlice(arena) catch rows.items;
 }
 
-pub fn hasEntries(entries: []const SeedEntry) bool {
+pub fn hasEntries(entries: []const HistEntry) bool {
     for (entries) |e| {
         if (!e.deleted) return true;
     }
@@ -449,6 +433,18 @@ pub fn paperTokens() canvas.DesignTokens {
     return t;
 }
 
+// A synthetic history sample — TEST-ONLY (the shipping Model starts empty and
+// fills from the history store). Exercises the header/entry row builder.
+const seed_history = [_]HistEntry{
+    .{ .id = 1, .group = "Today", .time = "2:45 PM", .text = "Let's ship the cream theme today and wire up the stat rail.", .app = "Chrome", .words = 11, .engine = .groq },
+    .{ .id = 2, .group = "Today", .time = "1:12 PM", .text = "Reminder to review the pull request before the standup.", .app = "Slack", .words = 9, .engine = .groq },
+    .{ .id = 3, .group = "Today", .time = "10:03 AM", .text = "Draft the release notes for version zero point one.", .app = "Notes", .words = 9, .engine = .whispercpp },
+    .{ .id = 4, .group = "Yesterday", .time = "6:30 PM", .text = "The onboarding flow needs three permission steps.", .app = "Cursor", .words = 7, .engine = .groq },
+    .{ .id = 5, .group = "Yesterday", .time = "4:15 PM", .text = "Move the settings window into a secondary panel.", .app = "Mail", .words = 8, .engine = .groq },
+    .{ .id = 6, .group = "July 6", .time = "9:00 AM", .text = "Kick off the platform integration work this week.", .app = "Chrome", .words = 8, .engine = .groq },
+    .{ .id = 7, .group = "July 6", .time = "8:41 AM", .text = "Buy oat milk and coffee filters on the way home.", .app = "Notes", .words = 10, .engine = .whispercpp },
+};
+
 test "history rows insert group headers" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -483,11 +479,11 @@ test "provider rows mask saved keys and mark the edited one" {
     defer arena_state.deinit();
     var states = [_]KeyState{.{}} ** key_providers.len;
     states[0] = .{ .saved = true, .last4 = contracts.Buf(4).init("a96b"), .test_state = .ok };
-    const rows = providerRows(&states, .deepgram, arena_state.allocator());
+    const rows = providerRows(&states, .openai, arena_state.allocator());
     try std.testing.expectEqual(EngineId.groq, rows[0].id);
     try std.testing.expectEqualStrings("....a96b", rows[0].masked);
     try std.testing.expect(rows[0].test_ok);
-    // deepgram is index 1 in key_providers and is the one being edited.
+    // openai is index 1 in key_providers and is the one being edited.
     try std.testing.expect(rows[1].editing);
     try std.testing.expectEqualStrings("Not set", rows[1].masked);
 }

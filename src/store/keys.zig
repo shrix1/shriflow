@@ -117,7 +117,7 @@ const FakeRuntime = struct {
 
 test "account names are provider tags" {
     try std.testing.expectEqualStrings("groq", accountName(.groq));
-    try std.testing.expectEqualStrings("deepgram", accountName(.deepgram));
+    try std.testing.expectEqualStrings("vercel_gateway", accountName(.vercel_gateway));
     try std.testing.expect(requiresKey(.groq));
     try std.testing.expect(!requiresKey(.whispercpp));
 }
@@ -142,7 +142,7 @@ test "store set/get/delete via the fake keychain" {
     try std.testing.expectEqualStrings("gsk_live_123", (try store.get(.groq, &out)).?);
 
     // Providers are isolated by account.
-    try std.testing.expect(!store.has(.deepgram));
+    try std.testing.expect(!store.has(.mistral));
 
     try store.delete(.groq);
     try std.testing.expect(!store.has(.groq));

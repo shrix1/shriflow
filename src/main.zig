@@ -1,8 +1,8 @@
-//! Shriflow app root: Model, Msg, update — P4 UI.
+//! Shriflow app root: Model, Msg, update.
 //! The view lives in `app.native` (main window, settings, onboarding); the
-//! tray lives in the `status_item` below. Everything is driven by fake/seed
-//! data in the Model — P3 wires the real store/engines/platform through the
-//! same Msg tags (see the P4 report for the tag → data map).
+//! tray lives in the `status_item` below. The Model starts empty/honest (no
+//! seed history, 0 stats, no models installed) and fills from the real
+//! store/engines/platform through the Msg tags below.
 //!
 //! Contract discipline (other phases merge against this file): every contract
 //! Msg variant + its update arm is preserved (.platform/.stt/.fmt/.download/
@@ -46,7 +46,6 @@ const shell_scene: native_sdk.ShellConfig = .{ .windows = &shell_windows };
 // ------------------------------------------------------------ effect keys
 
 const poll_timer_key: u64 = 1; // repeating Bridge/engine-bus drain
-const dl_timer_key: u64 = 2;
 const clip_key: u64 = 3;
 
 // --------------------------------------------------- P3 runtime singletons
@@ -64,19 +63,28 @@ var g_session: session.Session = .{};
 var g_keys: [ui.key_providers.len]contracts.Buf(256) = @splat(.{});
 
 /// The most-recent finalized transcript — what "paste last transcript" (⌥⇧V)
-/// and the tray "Copy last transcript" replay. Set on every completed
-/// dictation; NOT the P4 seed history (which is UI demo data).
+/// and the tray "Copy last transcript" replay. Set on every completed dictation.
 var g_last_text: contracts.Buf(4096) = .{};
 
 /// Long-lived, thread-safe allocator engines keep worker/context state in.
 const engine_gpa = std.heap.smp_allocator;
+
+/// Resolved ~/Library/Application Support/Shriflow/models — filled by the
+/// boot-time install scan and reused by the model downloader. Empty until
+/// resolved; a resolve failure just leaves downloads/scan unavailable.
+var g_models_dir_buf: [1024]u8 = undefined;
+var g_models_dir: []const u8 = "";
+
+/// Per-model cooperative cancel tokens for in-flight downloads (the download
+/// worker holds a stable pointer to one for the life of the transfer).
+var g_dl_cancels: [ui.local_models.len]session.stt.models.CancelToken = @splat(.{});
 
 // ------------------------------------------------------------------ model
 
 /// A fresh install has NO keys configured (the in-memory `g_keys` cache is
 /// empty), so the settings Keys list reflects that honestly — every provider
 /// shows "add a key" until the user saves one. (Was a demo seed that falsely
-/// claimed Groq/Deepgram were saved, contradicting Test.)
+/// claimed keys were already saved, contradicting Test.)
 const default_key_states = [_]ui.KeyState{.{}} ** ui.key_providers.len;
 
 pub const Msg = union(enum) {
@@ -91,14 +99,11 @@ pub const Msg = union(enum) {
     set_mode_local,
     toggle_cloud_engine,
     toggle_cloud_model,
-    toggle_realtime_engine,
     close_picker,
     pick_cloud_engine: EngineId,
     pick_cloud_model: []const u8,
-    pick_realtime_engine: EngineId,
     pick_local_model: []const u8,
     download_model: []const u8,
-    dl_tick: native_sdk.EffectTimer,
 
     // --- formatting ---
     toggle_formatter_engine,
@@ -108,7 +113,6 @@ pub const Msg = union(enum) {
     toggle_formatter_enabled,
 
     // --- behavior ---
-    toggle_realtime_mode,
     toggle_launch_login,
     toggle_history,
     toggle_offline_fallback,
@@ -157,9 +161,9 @@ pub const Msg = union(enum) {
     // model-contract step stays quiet.
     pub const view_unbound = .{
         "show_main",  "start_dictation", "copy_last",  "quit_app",
-        "dl_tick",    "platform",        "stt",        "fmt",
-        "download",   "poll_tick",       "fmt_fetch",  "fmt_line",
-        "clip",       "file_io",
+        "platform",   "stt",             "fmt",        "download",
+        "poll_tick",  "fmt_fetch",       "fmt_line",   "clip",
+        "file_io",
     };
 };
 
@@ -170,21 +174,23 @@ pub const Model = struct {
     open_picker: ui.Picker = .none,
     capturing: ui.Capturing = .none,
 
-    // settings mirror + stats (seed; P3 loads the real store)
+    // settings mirror + live stats (the history store folds real dictations in;
+    // a fresh install is 0/0/0 until the first dictation lands)
     settings: contracts.Settings = .{},
-    stats: contracts.Stats = .{ .total_words = 18_432, .avg_wpm = 128, .day_streak = 7 },
+    stats: contracts.Stats = .{},
 
-    // seed history
-    history: [ui.seed_history.len]ui.SeedEntry = ui.seed_history,
+    // dictation history — empty on a fresh install ("No dictations yet")
+    history: [0]ui.HistEntry = .{},
 
     // API keys (seed)
     key_states: [ui.key_providers.len]ui.KeyState = default_key_states,
     key_edit: EngineId = .groq,
     key_draft: canvas.TextBuffer(256) = .{}, // modern sk-proj-… keys exceed 128
 
-    // local model manager (seed: Quality available, Balanced installed, Light mid-download)
-    dl_state: [ui.local_models.len]ui.DlState = .{ .available, .installed, .downloading },
-    dl_pct: [ui.local_models.len]f32 = .{ 0, 1, 0.45 },
+    // local model manager — honest "not installed" for every model until boot()'s
+    // real install scan sets state; downloads report real progress, never fake.
+    dl_state: [ui.local_models.len]ui.DlState = .{ .available, .available, .available },
+    dl_pct: [ui.local_models.len]f32 = .{ 0, 0, 0 },
 
     // onboarding: unknown until boot()'s check_permissions reports real TCC state
     perms: [3]contracts.PermState = .{ .unknown, .unknown, .unknown },
@@ -265,9 +271,6 @@ pub const Model = struct {
     pub fn cloudModelName(m: *const Model) []const u8 {
         return ui.modelName(ui.cloudModels(m.settings.cloud_engine), m.settings.cloud_model.slice());
     }
-    pub fn realtimeEngineName(m: *const Model) []const u8 {
-        return ui.engineName(m.settings.realtime_engine);
-    }
 
     // -------- transcription: option lists --------
     pub fn cloudEngineOptions(m: *const Model, arena: std.mem.Allocator) []const ui.EngineOption {
@@ -275,9 +278,6 @@ pub const Model = struct {
     }
     pub fn cloudModelOptions(m: *const Model, arena: std.mem.Allocator) []const ui.ModelOption {
         return ui.modelOptions(ui.cloudModels(m.settings.cloud_engine), m.settings.cloud_model.slice(), arena);
-    }
-    pub fn realtimeEngineOptions(m: *const Model, arena: std.mem.Allocator) []const ui.EngineOption {
-        return ui.engineOptions(&ui.realtime_engines, m.settings.realtime_engine, arena);
     }
     pub fn localModelChips(m: *const Model, arena: std.mem.Allocator) []const ui.LocalModelOption {
         return ui.localModelOptions(m.settings.local_model.slice(), arena);
@@ -310,9 +310,6 @@ pub const Model = struct {
     pub fn pkCloudModel(m: *const Model) bool {
         return m.open_picker == .cloud_model;
     }
-    pub fn pkRealtimeEngine(m: *const Model) bool {
-        return m.open_picker == .realtime_engine;
-    }
     pub fn pkFormatterEngine(m: *const Model) bool {
         return m.open_picker == .formatter_engine;
     }
@@ -335,9 +332,6 @@ pub const Model = struct {
     }
 
     // -------- behavior toggles (bound as `checked=`) --------
-    pub fn realtimeOn(m: *const Model) bool {
-        return m.settings.delivery_mode == .realtime;
-    }
     pub fn launchAtLogin(m: *const Model) bool {
         return m.settings.launch_at_login;
     }
@@ -412,13 +406,79 @@ fn localIndex(id: []const u8) ?usize {
     return null;
 }
 
+/// Resolve (once) the models directory into the static buffer. No-op on failure
+/// (downloads/scan simply stay unavailable rather than crashing a user path).
+fn resolveModelsDir() void {
+    if (g_models_dir.len != 0) return;
+    const asd = session.stt.models.defaultAppSupportDir(engine_gpa) catch return;
+    defer engine_gpa.free(asd);
+    const dir = session.stt.models.modelsDir(engine_gpa, asd) catch return;
+    defer engine_gpa.free(dir);
+    if (dir.len == 0 or dir.len > g_models_dir_buf.len) return;
+    @memcpy(g_models_dir_buf[0..dir.len], dir);
+    g_models_dir = g_models_dir_buf[0..dir.len];
+}
+
+/// Boot-time install scan: mark every local model whose file is actually on
+/// disk (at the exact registry size) as installed — honest state from the first
+/// frame, no fake "installed". Cheap synchronous stat on the loop thread.
+fn scanInstalledModels(model: *Model) void {
+    resolveModelsDir();
+    if (g_models_dir.len == 0) return;
+    var threaded = std.Io.Threaded.init(engine_gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for (ui.local_models, 0..) |lm, i| {
+        const info = session.stt.models.byId(lm.id) orelse continue;
+        if (session.stt.models.isInstalled(io, engine_gpa, g_models_dir, info)) {
+            model.dl_state[i] = .installed;
+            model.dl_pct[i] = 1;
+        }
+    }
+}
+
+/// Kick off a REAL model download on a worker thread (P2b `models.download`),
+/// which streams progress/terminal `DownloadEvent`s into `g_bus` (stamped seq 0)
+/// that `handleEngine` folds into the manager rows. Marks the row downloading
+/// synchronously; reverts to available if the worker can't start.
+fn startModelDownload(model: *Model, id: []const u8) void {
+    const i = localIndex(id) orelse return;
+    model.dl_state[i] = .downloading;
+    model.dl_pct[i] = 0;
+    if (@import("builtin").is_test) return; // never touch the network in unit tests
+    resolveModelsDir();
+    if (g_models_dir.len == 0) {
+        model.dl_state[i] = .available; // no models dir → nothing to download into
+        return;
+    }
+    g_dl_cancels[i] = .{}; // fresh cancel token for this attempt
+    // Registry literal (static lifetime): the worker holds the id for minutes.
+    const worker_id = ui.local_models[i].id;
+    const th = std.Thread.spawn(.{}, session.stt.models.download, .{
+        engine_gpa, g_models_dir, worker_id, g_bus.dlSink(0), &g_dl_cancels[i],
+    }) catch {
+        model.dl_state[i] = .available;
+        return;
+    };
+    th.detach();
+}
+
+/// Fold one download event into the local-model manager rows. A failed or
+/// cancelled download reverts to the honest not-installed state (the `.part`
+/// file stays for a later resume) — never a stuck spinner or a fake "installed".
+fn applyDownload(model: *Model, de: contracts.DownloadEvent) void {
+    const i = localIndex(de.model.slice()) orelse return;
+    if (de.err != null) {
+        model.dl_state[i] = .available;
+        model.dl_pct[i] = 0;
+        return;
+    }
+    model.dl_pct[i] = @as(f32, @floatFromInt(de.pct)) / 100.0;
+    model.dl_state[i] = if (de.done) .installed else .downloading;
+}
+
 fn firstCloudModel(engine: EngineId) contracts.Buf(64) {
     const cat = ui.cloudModels(engine);
-    if (cat.len > 0) return contracts.Buf(64).init(cat[0].id);
-    return .{};
-}
-fn firstRealtimeModel(engine: EngineId) contracts.Buf(64) {
-    const cat = ui.realtimeModels(engine);
     if (cat.len > 0) return contracts.Buf(64).init(cat[0].id);
     return .{};
 }
@@ -437,6 +497,10 @@ fn boot(model: *Model, fx: *Effects) void {
     // Reflect the real TCC state on the onboarding screen from the first frame
     // (the .permission events land in handlePlatform → model.perms).
     g_platform.cmd(.check_permissions);
+
+    // Reflect which local models are actually installed on disk from frame one
+    // (honest not-installed otherwise) — no fake seed state.
+    scanInstalledModels(model);
 
     // The repeating drain: every poll_interval_ms, fold the platform Bridge and
     // the engine bus into the app as ordinary Msgs (the fallback path that
@@ -568,7 +632,7 @@ fn beginRecording(model: *Model) void {
     if (sessionActive(model)) return;
     g_finish_at_ms = 0; // clear any stale grace/hide deadlines from the last session
     g_hud_hide_at_ms = 0;
-    _ = g_session.begin(model.settings, model.settings.delivery_mode, native_sdk.nowMs(), native_sdk.monotonicMs());
+    _ = g_session.begin(model.settings, native_sdk.nowMs(), native_sdk.monotonicMs());
     model.session_state = .recording;
     g_platform.cmd(.start_mic);
     g_platform.cmd(.{ .hud = .recording });
@@ -639,6 +703,13 @@ fn kickoffTranscribe(model: *Model) void {
 
 fn handleEngine(model: *Model, fx: *Effects, item: session.Stamped) void {
     _ = fx;
+    // Model downloads are session-independent (stamped seq 0), so handle them
+    // ABOVE the stale-seq guard — otherwise a dictation bumping g_session.seq
+    // would make the guard drop the download's progress/terminal events.
+    if (item.ev == .download) {
+        applyDownload(model, item.ev.download);
+        return;
+    }
     // Drop a stale worker's result (from a cancelled or older utterance): its
     // seq won't match the current session. Free any owned payload so the late
     // transcript/clean-text doesn't leak.
@@ -648,9 +719,6 @@ fn handleEngine(model: *Model, fx: *Effects, item: session.Stamped) void {
     }
     switch (item.ev) {
         .stt => |se| switch (se) {
-            // Batch ignores interims (realtime finals-injection is a follow-on);
-            // still free the event_alloc-owned partial text.
-            .partial => |p| contracts.event_alloc.free(p.text),
             .done => |t| {
                 onSttDone(model, t.text);
                 contracts.event_alloc.free(t.text); // event_alloc-owned — copied into session
@@ -665,12 +733,7 @@ fn handleEngine(model: *Model, fx: *Effects, item: session.Stamped) void {
             .fallback_raw => onFmtDone(model, g_session.raw()), // raw is session-owned; no free
             .err => onFmtDone(model, g_session.raw()),
         },
-        .download => |de| { // real P2b progress → the local-model manager rows
-            if (localIndex(de.model.slice())) |i| {
-                model.dl_pct[i] = @as(f32, @floatFromInt(de.pct)) / 100.0;
-                model.dl_state[i] = if (de.done) .installed else .downloading;
-            }
-        },
+        .download => {}, // handled above the stale-seq guard
     }
 }
 
@@ -786,7 +849,6 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         .set_mode_local => model.settings.stt_mode = .local,
         .toggle_cloud_engine => model.open_picker = if (model.open_picker == .cloud_engine) .none else .cloud_engine,
         .toggle_cloud_model => model.open_picker = if (model.open_picker == .cloud_model) .none else .cloud_model,
-        .toggle_realtime_engine => model.open_picker = if (model.open_picker == .realtime_engine) .none else .realtime_engine,
         .close_picker => model.open_picker = .none,
         .pick_cloud_engine => |e| {
             model.settings.cloud_engine = e;
@@ -797,38 +859,11 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.settings.cloud_model = contracts.Buf(64).init(id);
             model.open_picker = .none;
         },
-        .pick_realtime_engine => |e| {
-            model.settings.realtime_engine = e;
-            model.settings.realtime_model = firstRealtimeModel(e);
-            model.open_picker = .none;
-        },
         .pick_local_model => |id| model.settings.local_model = contracts.Buf(64).init(id),
-        .download_model => |id| {
-            if (localIndex(id)) |i| {
-                model.dl_state[i] = .downloading;
-                model.dl_pct[i] = 0;
-                fx.startTimer(.{
-                    .key = dl_timer_key,
-                    .interval_ms = 220,
-                    .mode = .repeating,
-                    .on_fire = Effects.timerMsg(.dl_tick),
-                });
-            }
-        },
-        .dl_tick => |timer| switch (timer.outcome) {
-            .fired => {
-                var any = false;
-                for (&model.dl_state, 0..) |*st, i| {
-                    if (st.* != .downloading) continue;
-                    model.dl_pct[i] = @min(1.0, model.dl_pct[i] + 0.08);
-                    if (model.dl_pct[i] >= 1.0) {
-                        st.* = .installed;
-                    } else any = true;
-                }
-                if (!any) fx.cancelTimer(dl_timer_key);
-            },
-            .rejected => {},
-        },
+        // Kick off a REAL download on a worker thread; its progress/terminal
+        // events stream back through g_bus (seq 0) → handleEngine. Real bytes,
+        // real percent, real "Installed" — never a faked animation.
+        .download_model => |id| startModelDownload(model, id),
 
         // ---- formatting ----
         .toggle_formatter_engine => model.open_picker = if (model.open_picker == .formatter_engine) .none else .formatter_engine,
@@ -845,7 +880,6 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         .toggle_formatter_enabled => model.settings.formatter_enabled = !model.settings.formatter_enabled,
 
         // ---- behavior ----
-        .toggle_realtime_mode => model.settings.delivery_mode = if (model.settings.delivery_mode == .realtime) .batch else .realtime,
         .toggle_launch_login => model.settings.launch_at_login = !model.settings.launch_at_login,
         .toggle_history => model.settings.history_enabled = !model.settings.history_enabled,
         .toggle_offline_fallback => model.settings.offline_fallback_to_local = !model.settings.offline_fallback_to_local,
@@ -934,13 +968,9 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         // Fast-path delivery (if registerDeliver is ever wired) routes through
         // the same handler as the poll drain. In poll-only mode this is unreached.
         .platform => |ev| handlePlatform(model, fx, ev),
-        // P2b download progress feeds the local model manager rows.
-        .download => |ev| {
-            if (localIndex(ev.model.slice())) |i| {
-                model.dl_pct[i] = @as(f32, @floatFromInt(ev.pct)) / 100.0;
-                model.dl_state[i] = if (ev.done) .installed else .downloading;
-            }
-        },
+        // P2b download progress feeds the local model manager rows (fast-path
+        // delivery; the poll drain routes through handleEngine's hoisted arm).
+        .download => |ev| applyDownload(model, ev),
         .stt, .fmt, .fmt_fetch, .fmt_line, .clip, .file_io => {},
     }
 }

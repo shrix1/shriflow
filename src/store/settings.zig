@@ -47,12 +47,9 @@ const Dto = struct {
     cloud_engine: []const u8,
     cloud_model: []const u8,
     local_model: []const u8,
-    realtime_engine: []const u8,
-    realtime_model: []const u8,
     formatter_enabled: bool,
     formatter_engine: []const u8,
     formatter_model: []const u8,
-    delivery_mode: []const u8,
     offline_fallback_to_local: bool,
     dictation_binding: BindingDto,
     paste_last_binding: BindingDto,
@@ -74,12 +71,9 @@ pub fn serialize(alloc: std.mem.Allocator, s: *const Settings) ![]u8 {
         .cloud_engine = @tagName(s.cloud_engine),
         .cloud_model = s.cloud_model.slice(),
         .local_model = s.local_model.slice(),
-        .realtime_engine = @tagName(s.realtime_engine),
-        .realtime_model = s.realtime_model.slice(),
         .formatter_enabled = s.formatter_enabled,
         .formatter_engine = @tagName(s.formatter_engine),
         .formatter_model = s.formatter_model.slice(),
-        .delivery_mode = @tagName(s.delivery_mode),
         .offline_fallback_to_local = s.offline_fallback_to_local,
         .dictation_binding = bindingDto(s.dictation_binding),
         .paste_last_binding = bindingDto(s.paste_last_binding),
@@ -162,14 +156,11 @@ pub fn deserialize(alloc: std.mem.Allocator, bytes: []const u8) Settings {
     def.cloud_engine = enumField(contracts.EngineId, o, "cloud_engine", def.cloud_engine);
     def.cloud_model = bufField(64, o, "cloud_model", def.cloud_model);
     def.local_model = bufField(64, o, "local_model", def.local_model);
-    def.realtime_engine = enumField(contracts.EngineId, o, "realtime_engine", def.realtime_engine);
-    def.realtime_model = bufField(64, o, "realtime_model", def.realtime_model);
 
     def.formatter_enabled = boolField(o, "formatter_enabled", def.formatter_enabled);
     def.formatter_engine = enumField(contracts.EngineId, o, "formatter_engine", def.formatter_engine);
     def.formatter_model = bufField(64, o, "formatter_model", def.formatter_model);
 
-    def.delivery_mode = enumField(contracts.DeliveryMode, o, "delivery_mode", def.delivery_mode);
     def.offline_fallback_to_local = boolField(o, "offline_fallback_to_local", def.offline_fallback_to_local);
 
     def.dictation_binding = readBinding(o, "dictation_binding", def.dictation_binding);
@@ -194,6 +185,9 @@ test "defaults match plan" {
     const s = defaultSettings();
     try std.testing.expectEqual(contracts.EngineId.groq, s.cloud_engine);
     try std.testing.expect(s.formatter_enabled);
+    // Default formatter is the Vercel AI Gateway + a fast open model.
+    try std.testing.expectEqual(contracts.EngineId.vercel_gateway, s.formatter_engine);
+    try std.testing.expectEqualStrings("openai/gpt-oss-20b", s.formatter_model.slice());
     try std.testing.expectEqual(contracts.BindingKind.fn_key, s.dictation_binding.kind);
     try std.testing.expectEqualStrings("whisper-large-v3-turbo", s.cloud_model.slice());
 }
@@ -202,10 +196,9 @@ test "roundtrip preserves every field" {
     const a = std.testing.allocator;
     var s = defaultSettings();
     s.stt_mode = .local;
-    s.cloud_engine = .deepgram;
-    s.cloud_model = contracts.Buf(64).init("nova-3");
+    s.cloud_engine = .openai;
+    s.cloud_model = contracts.Buf(64).init("gpt-4o-transcribe");
     s.formatter_enabled = false;
-    s.delivery_mode = .realtime;
     s.dictation_binding = .{ .kind = .chord, .key_code = 49, .opt = true };
     s.language = contracts.Buf(8).init("en");
     s.onboarding_done = true;
@@ -216,9 +209,8 @@ test "roundtrip preserves every field" {
 
     try std.testing.expectEqual(s.stt_mode, back.stt_mode);
     try std.testing.expectEqual(s.cloud_engine, back.cloud_engine);
-    try std.testing.expectEqualStrings("nova-3", back.cloud_model.slice());
+    try std.testing.expectEqualStrings("gpt-4o-transcribe", back.cloud_model.slice());
     try std.testing.expectEqual(false, back.formatter_enabled);
-    try std.testing.expectEqual(contracts.DeliveryMode.realtime, back.delivery_mode);
     try std.testing.expectEqual(contracts.BindingKind.chord, back.dictation_binding.kind);
     try std.testing.expectEqual(@as(u16, 49), back.dictation_binding.key_code);
     try std.testing.expect(back.dictation_binding.opt);

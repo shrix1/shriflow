@@ -54,7 +54,6 @@ pub fn freeOwned(ev: EngineEvent) void {
     switch (ev) {
         .stt => |s| switch (s) {
             .done => |t| contracts.event_alloc.free(t.text),
-            .partial => |p| contracts.event_alloc.free(p.text),
             .err => {},
         },
         .fmt => |f| switch (f) {
@@ -71,8 +70,8 @@ pub fn freeOwned(ev: EngineEvent) void {
 pub const Stamped = struct { seq: u64, ev: EngineEvent };
 
 /// Thread-safe FIFO for seq-stamped `EngineEvent`s. Bounded; on overflow it
-/// drops (and frees) the OLDEST — under a realtime partial flood a dropped
-/// interim is harmless, and freeing prevents an owned-payload leak.
+/// drops (and frees) the OLDEST — a dropped event under a flood is harmless,
+/// and freeing prevents an owned-payload leak.
 pub const EngineBus = struct {
     pub const cap = 128;
     /// Round-robin stamp contexts (a worker holds a pointer to one until it
@@ -124,6 +123,10 @@ pub const EngineBus = struct {
         const s: *StampCtx = @ptrCast(@alignCast(ctx));
         s.bus.post(s.seq, .{ .fmt = ev });
     }
+    fn postDl(ctx: *anyopaque, ev: DownloadEvent) void {
+        const s: *StampCtx = @ptrCast(@alignCast(ctx));
+        s.bus.post(s.seq, .{ .download = ev });
+    }
 
     /// A `contracts.SttSink` stamping every post with `seq`.
     pub fn sttSink(self: *EngineBus, seq: u64) contracts.SttSink {
@@ -136,6 +139,15 @@ pub const EngineBus = struct {
         const slot = &self.stamps[seq % stamp_slots];
         slot.* = .{ .bus = self, .seq = seq };
         return .{ .ctx = slot, .post_fn = postFmt };
+    }
+    /// A model-download sink (`models.DownloadSink`) stamping every post with
+    /// `seq`. main.zig stamps downloads with seq 0 (they're session-independent),
+    /// and `handleEngine` handles `.download` ABOVE the stale-seq guard so a
+    /// dictation bumping the session seq never drops download progress.
+    pub fn dlSink(self: *EngineBus, seq: u64) stt.models.DownloadSink {
+        const slot = &self.stamps[seq % stamp_slots];
+        slot.* = .{ .bus = self, .seq = seq };
+        return .{ .ctx = slot, .post_fn = postDl };
     }
 };
 
@@ -155,7 +167,6 @@ const max_text = 16 * 1024;
 /// bumps it, and a late STT/format callback for an older seq is discarded.
 pub const Session = struct {
     seq: u64 = 0,
-    mode: contracts.DeliveryMode = .batch,
     active: contracts.Settings = .{},
     spans: contracts.SessionSpans = .{},
     started_ms: i64 = 0,
@@ -174,9 +185,8 @@ pub const Session = struct {
 
     /// Start a fresh utterance. Returns the new seq (callers stamp async work
     /// with it and check it on the way back).
-    pub fn begin(self: *Session, settings: contracts.Settings, mode: contracts.DeliveryMode, now_ms: i64, now_mono: u64) u64 {
+    pub fn begin(self: *Session, settings: contracts.Settings, now_ms: i64, now_mono: u64) u64 {
         self.seq +%= 1;
-        self.mode = mode;
         self.active = settings;
         self.spans = .{};
         self.started_ms = now_ms;
@@ -388,6 +398,17 @@ test "engine bus fifo + stamped sink forwarding" {
     try std.testing.expectEqual(@as(usize, 0), b.drain(&out));
 }
 
+test "engine bus dlSink stamps download events with seq 0" {
+    var b = EngineBus{};
+    b.dlSink(0).post(.{ .model = contracts.Buf(64).init("small-q5_1"), .pct = 42, .done = false });
+    var out: [4]Stamped = undefined;
+    try std.testing.expectEqual(@as(usize, 1), b.drain(&out));
+    try std.testing.expectEqual(@as(u64, 0), out[0].seq);
+    try std.testing.expectEqual(EngineEvent.download, std.meta.activeTag(out[0].ev));
+    try std.testing.expectEqual(@as(u8, 42), out[0].ev.download.pct);
+    try std.testing.expect(!out[0].ev.download.done);
+}
+
 test "engine bus stamps distinguish sessions (stale-result guard)" {
     var b = EngineBus{};
     b.sttSink(5).post(.{ .err = .{ .kind = .network, .engine = .groq } });
@@ -438,7 +459,7 @@ test "session accumulates audio, snapshots settings, guards seq" {
 
     var settings = contracts.Settings{};
     settings.cloud_engine = .groq;
-    const seq1 = s.begin(settings, .batch, 1_700_000_000_000, 1000);
+    const seq1 = s.begin(settings, 1_700_000_000_000, 1000);
     try std.testing.expectEqual(@as(u64, 1), seq1);
 
     const frame = [_]i16{ 1, 2, 3, 4, 5 };
@@ -447,7 +468,7 @@ test "session accumulates audio, snapshots settings, guards seq" {
     try std.testing.expectEqual(@as(usize, 10), s.samples().len);
 
     // A new utterance bumps seq and resets — a stale seq1 result is ignorable.
-    const seq2 = s.begin(settings, .batch, 1_700_000_000_100, 2000);
+    const seq2 = s.begin(settings, 1_700_000_000_100, 2000);
     try std.testing.expectEqual(@as(u64, 2), seq2);
     try std.testing.expectEqual(@as(usize, 0), s.samples().len);
 }

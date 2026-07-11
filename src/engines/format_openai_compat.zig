@@ -32,6 +32,10 @@ const FormatEvent = contracts.FormatEvent;
 const EngineId = contracts.EngineId;
 
 pub const default_base_urls = std.StaticStringMap([]const u8).initComptime(.{
+    // Vercel AI Gateway: OpenAI Chat-Completions compatible; auto-routes
+    // `creator/model` strings (e.g. gpt-oss to Cerebras/Groq) with fallback.
+    // Auth is `Authorization: Bearer <AI_GATEWAY_API_KEY>` — same as the rest.
+    .{ "vercel_gateway", "https://ai-gateway.vercel.sh/v1" },
     .{ "groq", "https://api.groq.com/openai/v1" },
     .{ "cerebras", "https://api.cerebras.ai/v1" },
     .{ "gemini", "https://generativelanguage.googleapis.com/v1beta/openai" },
@@ -296,11 +300,26 @@ const MockT = struct {
     fail: ?net_http.SendError = null,
     delay_ms: u32 = 0,
     saw_json_ct: bool = false,
+    // Captured request URL + body (stable in-struct storage, no scratch coupling).
+    url_buf: [256]u8 = undefined,
+    url_len: usize = 0,
+    req_buf: [1024]u8 = undefined,
+    req_len: usize = 0,
     fn t(self: *MockT) net_http.Transport {
         return .{ .ctx = self, .send_fn = send };
     }
-    fn send(ctx: *anyopaque, gpa: std.mem.Allocator, _: net_http.Method, _: []const u8, headers: []const net_http.Header, _: []const u8, _: u32) net_http.SendError!net_http.Response {
+    fn capturedUrl(self: *const MockT) []const u8 {
+        return self.url_buf[0..self.url_len];
+    }
+    fn capturedBody(self: *const MockT) []const u8 {
+        return self.req_buf[0..self.req_len];
+    }
+    fn send(ctx: *anyopaque, gpa: std.mem.Allocator, _: net_http.Method, url: []const u8, headers: []const net_http.Header, req_body: []const u8, _: u32) net_http.SendError!net_http.Response {
         const self: *MockT = @ptrCast(@alignCast(ctx));
+        self.url_len = @min(url.len, self.url_buf.len);
+        @memcpy(self.url_buf[0..self.url_len], url[0..self.url_len]);
+        self.req_len = @min(req_body.len, self.req_buf.len);
+        @memcpy(self.req_buf[0..self.req_len], req_body[0..self.req_len]);
         for (headers) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "content-type") and std.mem.indexOf(u8, h.value, "application/json") != null) self.saw_json_ct = true;
         }
@@ -370,6 +389,20 @@ test "runCore happy path returns cleaned text + sends JSON content-type" {
     try testing.expect(r == .ok);
     try testing.expectEqualStrings("Send the email.", r.ok);
     try testing.expect(ok.saw_json_ct);
+}
+
+test "vercel gateway formatter hits the gateway URL with the gpt-oss model" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var mock = MockT{ .status = 200, .body = "{\"choices\":[{\"message\":{\"content\":\"Clean.\"}}]}" };
+    const fctx = ctxFor(.vercel_gateway, "openai/gpt-oss-20b", "gw_key");
+    const r = runCore(arena.allocator(), "please clean up this dictated sentence", &fctx, mock.t());
+    try testing.expect(r == .ok);
+    // The gateway's default base URL + the OpenAI-compat chat-completions path.
+    try testing.expectEqualStrings("https://ai-gateway.vercel.sh/v1/chat/completions", mock.capturedUrl());
+    // The creator/model string rides the request body verbatim.
+    try testing.expect(std.mem.indexOf(u8, mock.capturedBody(), "\"model\":\"openai/gpt-oss-20b\"") != null);
+    try testing.expect(mock.saw_json_ct);
 }
 
 test "runCore 401 → auth error" {

@@ -7,8 +7,6 @@ const std = @import("std");
 const contracts = @import("../contracts.zig");
 
 pub const openai_compat = @import("stt_openai_compat.zig");
-pub const deepgram = @import("stt_deepgram.zig");
-pub const elevenlabs = @import("stt_elevenlabs.zig");
 pub const whispercpp = @import("stt_whispercpp.zig");
 pub const models = @import("models.zig");
 
@@ -17,17 +15,13 @@ pub const models = @import("models.zig");
 pub fn engineFor(gpa: std.mem.Allocator, id: contracts.EngineId) ?contracts.SttEngine {
     return switch (id) {
         .groq, .openai, .mistral, .custom_compat => openai_compat.engine(gpa, id),
-        .deepgram => deepgram.engine(gpa),
-        .elevenlabs => elevenlabs.engine(gpa),
         .whispercpp => whispercpp.engine(gpa),
-        .cerebras, .gemini => null, // formatter-only providers
+        .cerebras, .gemini, .vercel_gateway => null, // formatter-only providers
     };
 }
 
 test {
     _ = openai_compat;
-    _ = deepgram;
-    _ = elevenlabs;
     _ = whispercpp;
     _ = models;
 }

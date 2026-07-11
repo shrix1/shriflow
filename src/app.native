@@ -192,20 +192,6 @@
                   </column>
                 </column>
               </else>
-
-              <column gap="8">
-                <text foreground="text_muted">Realtime streaming provider</text>
-                <stack>
-                  <select on-press="toggle_realtime_engine" placeholder="Realtime provider">{realtimeEngineName}</select>
-                  <if test="{pkRealtimeEngine}">
-                    <dropdown-menu anchor="below" anchor-alignment="stretch" on-dismiss="close_picker">
-                      <for each="realtimeEngineOptions" key="name" as="o">
-                        <menu-item selected="{o.selected}" on-press="pick_realtime_engine:{o.id}">{o.name}</menu-item>
-                      </for>
-                    </dropdown-menu>
-                  </if>
-                </stack>
-              </column>
             </column>
           </if>
 
@@ -289,13 +275,6 @@
           <if test="{secBehavior}">
             <column gap="12">
               <text foreground="text_muted">Behavior</text>
-              <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
-                <column grow="1" gap="2">
-                  <text>Realtime dictation</text>
-                  <text foreground="text_muted">Stream finalized words as you speak.</text>
-                </column>
-                <switch checked="{realtimeOn}" on-change="toggle_realtime_mode" label="Realtime dictation" />
-              </row>
               <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
                 <column grow="1" gap="2">
                   <text>Launch at login</text>

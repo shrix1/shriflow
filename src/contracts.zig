@@ -50,7 +50,6 @@ const std = @import("std");
 
 pub const sample_rate_hz: u32 = 16_000;
 pub const level_update_hz: u32 = 30;
-pub const waveform_bars: usize = 16;
 pub const hold_tap_threshold_ms: u32 = 300;
 pub const format_timeout_ms: u32 = 1_200;
 pub const format_skip_max_words: usize = 3;
@@ -78,13 +77,12 @@ pub const EngineId = enum {
     groq,
     openai,
     mistral,
-    elevenlabs,
-    deepgram,
     custom_compat,
     whispercpp,
     // formatter-only providers
     cerebras,
     gemini,
+    vercel_gateway,
 
     pub fn isLocal(self: EngineId) bool {
         return self == .whispercpp;
@@ -203,15 +201,7 @@ pub const Transcript = struct {
     engine: EngineId,
 };
 
-pub const Partial = struct {
-    /// Owned by `event_alloc` (same rule as Transcript.text).
-    text: []const u8,
-    /// true = endpoint-finalized segment (inject it); false = interim (HUD only).
-    final: bool,
-};
-
 pub const SttEvent = union(enum) {
-    partial: Partial,
     done: Transcript,
     err: EngineError,
 };
@@ -229,11 +219,6 @@ pub const SttOpts = struct {
     base_url: Buf(256) = .{},
 };
 
-pub const SttCaps = struct {
-    batch: bool = true,
-    streaming: bool = false,
-};
-
 /// Posted by engines from worker threads; the session wires a sink that
 /// forwards into the Bridge.
 pub const SttSink = struct {
@@ -244,41 +229,15 @@ pub const SttSink = struct {
     }
 };
 
-pub const StreamSession = struct {
-    ctx: *anyopaque,
-    push_fn: *const fn (ctx: *anyopaque, chunk: AudioChunk) void,
-    finish_fn: *const fn (ctx: *anyopaque) void,
-    cancel_fn: *const fn (ctx: *anyopaque) void,
-    pub fn pushAudio(self: *const StreamSession, chunk: AudioChunk) void {
-        self.push_fn(self.ctx, chunk);
-    }
-    pub fn finish(self: *const StreamSession) void {
-        self.finish_fn(self.ctx);
-    }
-    pub fn cancel(self: *const StreamSession) void {
-        self.cancel_fn(self.ctx);
-    }
-};
-
-/// STT engine vtable. Batch: `transcribe` returns immediately; exactly one
-/// terminal SttEvent (.done or .err) is posted to the sink from a worker
-/// thread. Streaming: `openStream` returns a session the caller feeds;
-/// partials flow to the sink; exactly one terminal event after finish/cancel.
+/// STT engine vtable. Batch only: `transcribe` returns immediately and exactly
+/// one terminal SttEvent (.done or .err) is posted to the sink from a worker
+/// thread. (Realtime/streaming was removed — the app is batch push-to-talk.)
 pub const SttEngine = struct {
     ctx: *anyopaque,
-    caps_fn: *const fn (ctx: *anyopaque) SttCaps,
     transcribe_fn: *const fn (ctx: *anyopaque, samples: []const i16, opts: SttOpts, sink: SttSink) void,
-    open_stream_fn: ?*const fn (ctx: *anyopaque, opts: SttOpts, sink: SttSink) ?*StreamSession = null,
 
-    pub fn caps(self: *const SttEngine) SttCaps {
-        return self.caps_fn(self.ctx);
-    }
     pub fn transcribe(self: *const SttEngine, samples: []const i16, opts: SttOpts, sink: SttSink) void {
         self.transcribe_fn(self.ctx, samples, opts, sink);
-    }
-    pub fn openStream(self: *const SttEngine, opts: SttOpts, sink: SttSink) ?*StreamSession {
-        const f = self.open_stream_fn orelse return null;
-        return f(self.ctx, opts, sink);
     }
 };
 
@@ -434,8 +393,6 @@ pub const SessionSpans = struct {
 
 // ------------------------------------------------------------------ session
 
-pub const DeliveryMode = enum { batch, realtime };
-
 pub const SessionState = enum {
     idle,
     recording,
@@ -457,15 +414,11 @@ pub const Settings = struct {
     cloud_engine: EngineId = .groq,
     cloud_model: Buf(64) = Buf(64).init("whisper-large-v3-turbo"),
     local_model: Buf(64) = Buf(64).init("small-q5_1"),
-    /// Streaming engine for realtime mode.
-    realtime_engine: EngineId = .deepgram,
-    realtime_model: Buf(64) = Buf(64).init("nova-3"),
 
     formatter_enabled: bool = true,
-    formatter_engine: EngineId = .groq,
-    formatter_model: Buf(64) = Buf(64).init("llama-3.1-8b-instant"),
+    formatter_engine: EngineId = .vercel_gateway,
+    formatter_model: Buf(64) = Buf(64).init("openai/gpt-oss-20b"),
 
-    delivery_mode: DeliveryMode = .batch,
     offline_fallback_to_local: bool = true,
 
     dictation_binding: Binding = .{ .kind = .fn_key },

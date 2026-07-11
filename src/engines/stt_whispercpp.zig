@@ -5,20 +5,16 @@
 //! `local_whisper.zig`, imported ONLY when the flag is on — so cloud-only
 //! builds link with no whisper/ggml/Metal and no C headers.
 //!
-//! The pure progressive-transcription machinery (VAD chunk boundaries +
-//! chunk-concatenation, `local_vad.zig`) is compiled and unit-tested in BOTH
-//! flag states. `engine()`:
+//! `engine()`:
 //!   - returns null when the flag is off (cloud-only build);
-//!   - when on, loads the model context once (kept warm), and exposes batch
-//!     (`transcribe`) + progressive streaming (`openStream`) that emit
-//!     `contracts.SttEvent`s off-thread through the sink/Bridge.
+//!   - when on, loads the model context once (kept warm) and exposes batch
+//!     transcription (`transcribe`) that emits `contracts.SttEvent`s off-thread
+//!     through the sink/Bridge. Batch push-to-talk only — realtime/streaming
+//!     (and its VAD) were removed.
 
 const std = @import("std");
 const contracts = @import("../contracts.zig");
 const build_opts = @import("shriflow_build");
-
-/// Pure VAD + progressive segmentation (no whisper dependency) — always built.
-pub const vad = @import("local_vad.zig");
 
 pub const enabled = build_opts.local_stt;
 
@@ -42,9 +38,8 @@ pub fn engine(gpa: std.mem.Allocator) ?contracts.SttEngine {
 }
 
 test {
-    // Pull the pure VAD/progressive tests into `zig build test` (both flag
-    // states), and — under -Dlocal-stt=true — the whisper link + binding tests.
-    _ = vad;
+    // Under -Dlocal-stt=true this pulls in the whisper link + binding tests;
+    // with the flag off, `impl` is the null stub.
     _ = impl;
 }
 
