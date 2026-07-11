@@ -496,11 +496,13 @@ static void hud_fire(int action) {
         }
         case HUD_PROCESSING: {
             [self drawCancelChip:gCancelRect];
-            [self drawSpinnerAt:NSMakePoint(NSMidX(rect), NSMidY(rect)) radius:10];
+            // Spinner/check scale with the pill so shrinking the theme
+            // tokens shrinks everything in step.
+            [self drawSpinnerAt:NSMakePoint(NSMidX(rect), NSMidY(rect)) radius:rect.size.height * 0.28];
             break;
         }
         case HUD_SUCCESS: {
-            [self drawCheckAt:NSMakePoint(NSMidX(rect), NSMidY(rect)) size:12 width:2.0 color:themeColor(C_CONFIRM)];
+            [self drawCheckAt:NSMakePoint(NSMidX(rect), NSMidY(rect)) size:rect.size.height * 0.32 width:2.0 color:themeColor(C_CONFIRM)];
             break;
         }
         case HUD_ERROR: {
