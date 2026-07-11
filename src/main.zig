@@ -636,8 +636,14 @@ fn handlePlatform(model: *Model, fx: *Effects, ev: contracts.PlatformEvent) void
             .copy_pressed => {}, // the shim copies the card text from the clipboard itself
             .card_dismissed => {
                 // Dismiss returns both the fallback card and a lingering error
-                // state to idle (an .err otherwise sticks with no dismiss path).
-                if (model.session_state == .card or model.session_state == .err) model.session_state = .idle;
+                // state to idle (an .err otherwise sticks with no dismiss path)
+                // AND orders the panel out — the ✕ must actually close it, and
+                // nothing else re-derives the HUD from state, so hide explicitly.
+                if (model.session_state == .card or model.session_state == .err) {
+                    model.session_state = .idle;
+                    g_hud_hide_at_ms = 0; // cancel any pending deferred hide
+                    g_platform.cmd(.{ .hud = .hidden });
+                }
             },
         },
         .focus => {}, // unused: the injector re-probes focus internally

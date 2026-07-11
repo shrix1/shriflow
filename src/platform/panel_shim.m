@@ -328,17 +328,27 @@ static void hud_fire(int action) {
     const double rCard = shriflow_theme_metric(M_RADIUS_CARD);
     const double W = self.bounds.size.width;
 
+    // The fallback card stands alone at the bottom — no empty pill behind it
+    // (recording is over by the time it shows, so an idle pill just reads as a
+    // stray oval). Every other state draws the pill.
+    if (gHudState == HUD_CARD) {
+        NSRect cardRect = NSMakeRect((W - cardW) / 2, 0, cardW, cardH);
+        [self drawCard:cardRect radius:rCard];
+        return;
+    }
+
     NSRect pillRect = NSMakeRect((W - pillW) / 2, 0, pillW, pillH);
     [self drawPill:pillRect radius:rPill];
-
-    if (gHudState == HUD_CARD) {
-        NSRect cardRect = NSMakeRect((W - cardW) / 2, pillH + 12, cardW, cardH);
-        [self drawCard:cardRect radius:rCard];
-    }
 }
 
 - (void)drawPill:(NSRect)rect radius:(double)radius {
-    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:rect xRadius:radius / 2 yRadius:radius / 2];
+    // A capsule, never an ellipse: the pill radius is a "fully round" sentinel
+    // (999). Passing it straight to both x/y radii makes AppKit clamp each to
+    // half its own dimension (width/2 AND height/2) → a rugby-ball oval. Clamp
+    // to height/2 ourselves and use it for BOTH axes so the ends are true
+    // semicircles and the top/bottom stay flat — the clean Wispr pill.
+    const CGFloat r = MIN(radius, rect.size.height / 2.0);
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:rect xRadius:r yRadius:r];
     NSColor *fill = (gHudState == HUD_ERROR) ? themeColor(C_ERROR) : themeColor(C_BG);
     [fill set];
     [bg fill];

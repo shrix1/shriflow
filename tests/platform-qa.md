@@ -100,8 +100,13 @@ a **subtle gray ✕ circle** on the left (32 pt), a **row of ~10 thick rounded
 by eye. Levels come from the live `audio_level` (RMS @ ~30 Hz).
 
 **Look**
-- [ ] Pill is the dark rounded 210×48 shape; ✕ sits in a subtle gray circle on
-      the left and ✓ in a solid white circle on the right, each ~32 pt.
+- [ ] Pill is a clean **capsule** — a 210×48 rounded rectangle with true
+      semicircular ends and flat top/bottom, **never a stretched oval / "rugby
+      ball"** (regression: passing the 999 sentinel to both x/y radii made AppKit
+      clamp to width/2 × height/2 → an ellipse; the radius is now clamped to
+      height/2 for both axes).
+- [ ] ✕ sits in a subtle gray circle on the left and ✓ in a solid white circle
+      on the right, each ~32 pt.
 - [ ] The center is ~10 **thick, evenly spaced, rounded** bars — a crisp
       equalizer, **not** thin sparse lines or dots, and not cramped/glitchy.
 - [ ] At silence the bars rest as a row of small **5×6 nubs** (a flat idle
@@ -133,8 +138,11 @@ by eye. Levels come from the live `audio_level` (RMS @ ~30 Hz).
       stays on the left.
 - [ ] Success: a ✓ flashes and the pill auto-hides after ~600 ms.
 - [ ] Error: ⚠ + message on the red pill, auto-hides after ~2.5 s.
-- [ ] Fallback **card** (hint + transcript + Copy + ✕) is unchanged; card Copy →
-      `.copy_pressed`, card ✕ → `.card_dismissed`.
+- [ ] Fallback **card** (hint + transcript + Copy + ✕) stands **alone** at the
+      bottom — there is **no empty pill/oval drawn behind or below it**.
+- [ ] Card Copy → `.copy_pressed`. Card ✕ → `.card_dismissed` and **the panel
+      actually closes** (orders out) — regression: the handler set state to idle
+      but never issued `.hud = .hidden`, so the ✕ appeared dead.
 
 ### Lifecycle
 - [ ] `set_accessory_mode(true)` hides the Dock icon; `(false)` shows it.
