@@ -122,7 +122,9 @@ test "a fresh install has no installed models and Download starts honestly" {
     model.settings.stt_mode = .local;
 
     const tree = try buildTree(arena, &model);
-    // Nothing is installed on a fresh install — no false "Installed" chip.
+    // Nothing is installed on a fresh install — every row says so explicitly,
+    // and no false "Installed" chip renders anywhere.
+    try testing.expect(anyText(tree.root, "Not installed"));
     try testing.expect(!anyText(tree.root, "Installed"));
     const dl = try expectByText(tree.root, .button, "Download");
     dispatch(&model, tree.msgForPointer(dl.id, .up).?);

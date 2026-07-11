@@ -191,7 +191,8 @@
                           <text foreground="success">Installed</text>
                         </if>
                         <if test="{d.available}">
-                          <button variant="outline" size="sm" icon="download" on-press="download_model:{d.id}">Download</button>
+                          <text foreground="text_muted">Not installed</text>
+                          <button variant="ghost" size="sm" icon="download" on-press="download_model:{d.id}">Download</button>
                         </if>
                         <if test="{d.downloading}">
                           <text foreground="text_muted">{d.pct_label}</text>
