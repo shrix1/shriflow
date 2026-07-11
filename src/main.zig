@@ -1462,6 +1462,25 @@ pub fn initialModel() Model {
     return m;
 }
 
+/// Menu-bar icon path: dev runs load the repo-relative asset (CWD = repo); a
+/// bundled .app launched from Finder has CWD "/" — resolve inside the
+/// bundle's Contents/Resources instead (the packager embeds assets/ there).
+var g_tray_icon_buf: [1024]u8 = undefined;
+fn trayIconPath() []const u8 {
+    const rel = "assets/tray-icon.png";
+    var exe_buf: [1024]u8 = undefined;
+    var n: u32 = exe_buf.len;
+    if (std.c._NSGetExecutablePath(&exe_buf, &n) != 0) return rel;
+    const exe = std.mem.sliceTo(exe_buf[0..], 0);
+    const dir = std.fs.path.dirname(exe) orelse return rel;
+    const p = std.fmt.bufPrint(&g_tray_icon_buf, "{s}/../Resources/{s}", .{ dir, rel }) catch return rel;
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    _ = std.Io.Dir.cwd().statFile(io, p, .{}) catch return rel; // not bundled → dev path
+    return p;
+}
+
 pub fn main(init: std.process.Init) !void {
     std.log.info("shriflow shim v{d}, session module ready", .{session.platform.shimVersion()});
 
@@ -1475,7 +1494,7 @@ pub fn main(init: std.process.Init) !void {
         .on_command = onCommand,
         .status_item = .{
             .title = "SF", // fallback if the template icon fails to resolve
-            .icon_path = "assets/tray-icon.png", // 5-bar equalizer glyph (template: system tints it)
+            .icon_path = trayIconPath(), // 5-bar equalizer glyph (template; bundle-aware path)
             .tooltip = "Shriflow",
             .items = &.{
                 .{ .id = 1, .label = "Start dictation", .command = "dictation.start" },
