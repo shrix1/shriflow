@@ -69,8 +69,13 @@ cleaned-up text pasted at your cursor, in ~1 s.
 ## Known limits (deferred to P5, none block M1)
 - The idle drain loop rebuilds the view ~66ÃÂ/s (battery cost) Ã¢ÂÂ the event-driven
   fast-path is the top P5 optimization.
-- History and settings don't yet persist across restarts (in-memory this
-  session).
+- Settings + history now persist (settings.json / history.jsonl under
+  ~/Library/Application Support/Shriflow) and API keys live in the macOS
+  Keychain. Dev caveat: ad-hoc rebuilds change the code signature, so macOS
+  may re-prompt for Keychain access until you sign with a stable identity.
+- The recording HUD shows AT THE NOTCH by default on notched MacBooks (pure
+  black wings + a small equalizer; the copy card drops down below the notch).
+  Settings -> Behavior -> "Recording indicator" switches Auto | Notch | Bottom.
 - Realtime mode was removed by request — the app is batch-only
   (paste-on-release). Local model download is fully wired (real HF fetch +
   resume + SHA-256); it needs a network run on your Mac to exercise end to end.

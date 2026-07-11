@@ -47,6 +47,8 @@ const shell_scene: native_sdk.ShellConfig = .{ .windows = &shell_windows };
 
 const poll_timer_key: u64 = 1; // repeating Bridge/engine-bus drain
 const clip_key: u64 = 3;
+const settings_file_key: u64 = 4; // async settings.json save
+const history_file_key: u64 = 5; // async history.jsonl save (distinct: can overlap)
 
 // --------------------------------------------------- P3 runtime singletons
 // The platform (event tap, mic, HUD, Bridge — worker threads), the engine
@@ -78,6 +80,22 @@ var g_models_dir: []const u8 = "";
 /// Per-model cooperative cancel tokens for in-flight downloads (the download
 /// worker holds a stable pointer to one for the life of the transfer).
 var g_dl_cancels: [ui.local_models.len]session.stt.models.CancelToken = @splat(.{});
+
+// ------------------------------ persistence (settings / history / Keychain)
+// Settings load synchronously at boot (they drive the initial route/bindings)
+// and save asynchronously via fx.writeFile on every change. History's source
+// of truth is the JSONL byte mirror below — exactly the file's content; the
+// Model's visible ring + stats are DERIVED from it on every change, so the
+// display always matches disk and delete/clear need no tombstones.
+const history_cap = 200; // visible ring (full history stays in the JSONL)
+const hist_bytes_cap = 512 * 1024; // < the 1 MiB fx.writeFile cap
+var g_keychain: session.platform.keychain.Runtime = .{};
+var g_settings_path_buf: [1024]u8 = undefined;
+var g_settings_path: []const u8 = "";
+var g_history_path_buf: [1024]u8 = undefined;
+var g_history_path: []const u8 = "";
+var g_hist_bytes: [hist_bytes_cap]u8 = undefined;
+var g_hist_len: usize = 0;
 
 // ------------------------------------------------------------------ model
 
@@ -116,6 +134,7 @@ pub const Msg = union(enum) {
     toggle_launch_login,
     toggle_history,
     toggle_offline_fallback,
+    set_hud_placement: contracts.HudPlacement,
     clear_history,
 
     // --- API keys ---
@@ -179,8 +198,11 @@ pub const Model = struct {
     settings: contracts.Settings = .{},
     stats: contracts.Stats = .{},
 
-    // dictation history — empty on a fresh install ("No dictations yet")
-    history: [0]ui.HistEntry = .{},
+    // dictation history — the visible ring, derived from the JSONL mirror
+    // (g_hist_bytes) by buildHistory. Empty on a fresh install ("No
+    // dictations yet"); chronological in storage, rendered newest-first.
+    history: [history_cap]ui.HistEntryOwned = @splat(.{}),
+    history_len: usize = 0,
 
     // API keys (seed)
     key_states: [ui.key_providers.len]ui.KeyState = default_key_states,
@@ -207,10 +229,10 @@ pub const Model = struct {
     // here to keep `native check --strict` quiet.
     pub const view_unbound = .{
         "route",       "settings_section", "open_picker", "capturing",
-        "settings",    "stats",            "history",     "key_states",
-        "key_edit",    "key_draft",        "dl_state",    "dl_pct",
-        "perms",       "playground",       "session_state", "clock",
-        "boot_ticks",
+        "settings",    "stats",            "history",     "history_len",
+        "key_states",  "key_edit",         "key_draft",   "dl_state",
+        "dl_pct",      "perms",            "playground",  "session_state",
+        "clock",       "boot_ticks",
     };
 
     // -------- routing predicates --------
@@ -226,10 +248,18 @@ pub const Model = struct {
 
     // -------- history + stats --------
     pub fn hasHistory(m: *const Model) bool {
-        return ui.hasEntries(&m.history);
+        return m.history_len > 0;
     }
     pub fn historyRows(m: *const Model, arena: std.mem.Allocator) []const ui.HistRow {
-        return ui.buildHistoryRows(&m.history, arena);
+        // Newest-first: walk the chronological ring backwards, deriving the
+        // day-group/time labels from each entry's timestamp NOW (so "Today"
+        // rolls over honestly at midnight).
+        const now_ms = native_sdk.nowMs();
+        const views = arena.alloc(ui.HistEntry, m.history_len) catch return &.{};
+        for (0..m.history_len) |i| {
+            views[i] = ui.ownedToView(&m.history[m.history_len - 1 - i], arena, now_ms);
+        }
+        return ui.buildHistoryRows(views, arena);
     }
     pub fn totalWords(m: *const Model) u64 {
         return m.stats.total_words;
@@ -391,18 +421,27 @@ pub const Model = struct {
         return n;
     }
 
+    // -------- behavior: recording indicator placement --------
+    pub fn hudPlacementOptions(m: *const Model, arena: std.mem.Allocator) []const ui.HudPlacementOption {
+        return ui.hudPlacementOptions(m.settings.hud_placement, arena);
+    }
+
     // -------- helpers used by update --------
     fn entryText(m: *const Model, id: u32) []const u8 {
-        for (m.history) |e| {
-            if (e.id == id and !e.deleted) return e.text;
+        for (m.history[0..m.history_len]) |*e| {
+            if (e.id == id) return e.text.slice();
         }
         return "";
     }
     fn newestText(m: *const Model) []const u8 {
-        for (m.history) |e| {
-            if (!e.deleted) return e.text;
+        if (m.history_len == 0) return "";
+        return m.history[m.history_len - 1].text.slice();
+    }
+    fn entryTs(m: *const Model, id: u32) ?i64 {
+        for (m.history[0..m.history_len]) |*e| {
+            if (e.id == id) return e.ts_ms;
         }
-        return "";
+        return null;
     }
 };
 
@@ -509,12 +548,213 @@ fn firstFormatterModel(engine: EngineId) contracts.Buf(64) {
     return .{};
 }
 
+// ==================================================== persistence wiring
+// LOAD is synchronous in boot() (cheap <512 KB reads; the loaded settings
+// drive the initial route + the binding/placement pushes). SAVE is async
+// fx.writeFile from update arms — never blocks the loop.
+
+/// Resolve (once) settings.json / history.jsonl paths into the static bufs.
+/// No-op on failure — the app just runs non-persistent rather than crashing.
+fn resolvePaths() void {
+    if (g_settings_path.len != 0) return;
+    const asd = session.stt.models.defaultAppSupportDir(engine_gpa) catch return;
+    defer engine_gpa.free(asd);
+    const sp = session.settings_store.settingsPath(engine_gpa, asd) catch return;
+    defer engine_gpa.free(sp);
+    const hp = session.history.historyPath(engine_gpa, asd) catch return;
+    defer engine_gpa.free(hp);
+    if (sp.len == 0 or sp.len > g_settings_path_buf.len) return;
+    if (hp.len == 0 or hp.len > g_history_path_buf.len) return;
+    @memcpy(g_settings_path_buf[0..sp.len], sp);
+    @memcpy(g_history_path_buf[0..hp.len], hp);
+    g_settings_path = g_settings_path_buf[0..sp.len];
+    g_history_path = g_history_path_buf[0..hp.len];
+}
+
+/// Whole-file read into `buf`; null on absence/oversize/error (all mean
+/// "start fresh" — the file self-heals on the next save).
+fn readWholeFile(path: []const u8, buf: []u8) ?[]u8 {
+    if (path.len == 0) return null;
+    var threaded = std.Io.Threaded.init(engine_gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = std.Io.Dir.cwd();
+    const st = dir.statFile(io, path, .{}) catch return null;
+    const size = std.math.cast(usize, st.size) orelse return null;
+    if (size > buf.len) return null;
+    var f = dir.openFile(io, path, .{ .mode = .read_only }) catch return null;
+    defer f.close(io);
+    const n = f.readPositionalAll(io, buf[0..size], 0) catch return null;
+    return buf[0..n];
+}
+
+/// Load settings.json (defensive parse — a missing/corrupt file yields
+/// defaults) and gate the initial route on the PERSISTED onboarding flag.
+fn loadSettings(model: *Model) void {
+    var buf: [16 * 1024]u8 = undefined;
+    if (readWholeFile(g_settings_path, &buf)) |bytes| {
+        model.settings = session.settings_store.deserialize(engine_gpa, bytes);
+    }
+    model.route = if (model.settings.onboarding_done) .main else .onboarding;
+}
+
+/// Rebuild the in-memory key cache + the settings-list "saved ••••1a2b" state
+/// from the Keychain, one generic-password item per provider. Not-found and
+/// read errors both leave the provider honestly unsaved.
+fn hydrateKeychain(model: *Model) void {
+    const store = session.keys.Store(session.platform.keychain.Runtime){ .runtime = &g_keychain };
+    for (ui.key_providers, 0..) |p, i| {
+        var buf: [256]u8 = undefined;
+        const got = store.get(p, &buf) catch {
+            std.log.warn("keychain read failed for {s}", .{@tagName(p)});
+            continue;
+        } orelse continue;
+        if (got.len == 0) continue;
+        g_keys[i] = contracts.Buf(256).init(got);
+        const tail = got[got.len - @min(got.len, 4) ..];
+        model.key_states[i] = .{ .saved = true, .last4 = contracts.Buf(4).init(tail), .test_state = .idle };
+    }
+}
+
+/// Load history.jsonl into the byte mirror, then derive the ring + stats.
+fn loadHistory(model: *Model) void {
+    if (readWholeFile(g_history_path, &g_hist_bytes)) |bytes| {
+        g_hist_len = bytes.len;
+    }
+    buildHistory(model, g_hist_bytes[0..g_hist_len]);
+}
+
+/// Derive the visible ring + stats from JSONL bytes (the single source of
+/// truth). Malformed/torn lines are skipped. `pub` so tests can exercise the
+/// real render path without fx or a live session.
+pub fn buildHistory(model: *Model, jsonl: []const u8) void {
+    model.history_len = 0;
+    var rows: [1024]session.history.Row = undefined;
+    var nrows: usize = 0;
+    var it = std.mem.splitScalar(u8, jsonl, '\n');
+    while (it.next()) |line| {
+        const e = session.history.parseEntry(engine_gpa, line) orelse continue;
+        if (nrows < rows.len) {
+            rows[nrows] = e.row;
+            nrows += 1;
+        }
+        // Visible ring: keep the newest `history_cap` (evict the oldest).
+        if (model.history_len == history_cap) {
+            std.mem.copyForwards(ui.HistEntryOwned, model.history[0 .. history_cap - 1], model.history[1..history_cap]);
+            model.history_len -= 1;
+        }
+        model.history[model.history_len] = .{
+            .id = @intCast(model.history_len + 1),
+            .ts_ms = e.row.ts_ms,
+            .text = e.text,
+            .app = e.app_bundle_id,
+            .engine = e.engine,
+            .words = e.row.words,
+        };
+        model.history_len += 1;
+    }
+    // Re-key sequentially so row ids are unique + stable within a frame.
+    for (model.history[0..model.history_len], 0..) |*e, i| e.id = @intCast(i + 1);
+    model.stats = session.history.computeStats(rows[0..nrows]);
+}
+
+/// Append one dictation as a JSONL line to the byte mirror (evicting whole
+/// oldest lines if the mirror would overflow). Full transcript text goes to
+/// the file; the visible ring's 1024-byte display cap is applied on rebuild.
+fn appendHistoryLine() void {
+    const rec = contracts.HistoryRecord{
+        .ts_ms = g_session.started_ms,
+        .duration_ms = g_session.durationMs(),
+        .words = session.history.wordsIn(g_session.finalText()),
+        .engine = session.sttEngineId(&g_session),
+        .outcome = g_session.outcome,
+        .app_bundle_id = g_session.app_bundle,
+        .spans = g_session.spans,
+        .text = g_session.finalText(),
+        .raw_text = g_session.raw(),
+    };
+    const line = session.history.recordToJson(engine_gpa, &rec) catch return;
+    defer engine_gpa.free(line);
+    const needed = line.len + 1;
+    if (needed > g_hist_bytes.len) return; // absurd single line — drop it
+    while (g_hist_len + needed > g_hist_bytes.len) {
+        // Evict the oldest line whole (mirror stays valid JSONL).
+        const nl = std.mem.indexOfScalar(u8, g_hist_bytes[0..g_hist_len], '\n') orelse {
+            g_hist_len = 0;
+            break;
+        };
+        std.mem.copyForwards(u8, g_hist_bytes[0 .. g_hist_len - nl - 1], g_hist_bytes[nl + 1 .. g_hist_len]);
+        g_hist_len -= nl + 1;
+    }
+    @memcpy(g_hist_bytes[g_hist_len .. g_hist_len + line.len], line);
+    g_hist_bytes[g_hist_len + line.len] = '\n';
+    g_hist_len += needed;
+}
+
+/// Remove the JSONL line whose ts_ms matches `ts` from the byte mirror
+/// (delete-row support; display rebuilds from the mirror afterwards).
+fn removeHistoryLine(ts: i64) void {
+    var start: usize = 0;
+    while (start < g_hist_len) {
+        const rel = std.mem.indexOfScalar(u8, g_hist_bytes[start..g_hist_len], '\n') orelse g_hist_len - start;
+        const end = start + rel; // line is [start, end)
+        const line = g_hist_bytes[start..end];
+        const row = session.history.parseRow(engine_gpa, line);
+        if (row != null and row.?.ts_ms == ts) {
+            const after = @min(end + 1, g_hist_len); // swallow the trailing \n
+            std.mem.copyForwards(u8, g_hist_bytes[start .. g_hist_len - (after - start)], g_hist_bytes[after..g_hist_len]);
+            g_hist_len -= after - start;
+            return;
+        }
+        start = end + 1;
+    }
+}
+
+/// Async settings save (fx.writeFile copies the bytes synchronously, so the
+/// serialized buffer can be freed immediately). is_test-guarded: the unit-test
+/// dispatch helper passes an undefined fx and must never touch the disk.
+fn persistSettings(model: *Model, fx: *Effects) void {
+    if (@import("builtin").is_test) return;
+    resolvePaths();
+    if (g_settings_path.len == 0) return;
+    const bytes = session.settings_store.serialize(engine_gpa, &model.settings) catch return;
+    defer engine_gpa.free(bytes);
+    fx.writeFile(.{
+        .key = settings_file_key,
+        .path = g_settings_path,
+        .bytes = bytes,
+        .on_result = Effects.fileMsg(.file_io),
+    });
+}
+
+/// Async whole-file history save from the byte mirror.
+fn persistHistory(fx: *Effects) void {
+    if (@import("builtin").is_test) return;
+    resolvePaths();
+    if (g_history_path.len == 0) return;
+    fx.writeFile(.{
+        .key = history_file_key,
+        .path = g_history_path,
+        .bytes = g_hist_bytes[0..g_hist_len],
+        .on_result = Effects.fileMsg(.file_io),
+    });
+}
+
 fn boot(model: *Model, fx: *Effects) void {
+    // Restore persisted state FIRST — it drives the initial route (onboarding
+    // vs main), the key list, the visible history, and the pushes below.
+    resolvePaths();
+    loadSettings(model);
+    hydrateKeychain(model);
+    loadHistory(model);
+
     // Bring up the platform (event tap + pre-warmed mic + HUD host) on the loop
-    // thread, then push the user's bindings so the hotkeys are live.
+    // thread, then push the user's LOADED bindings + HUD placement so the
+    // hotkeys/overlay reflect what was persisted, not defaults.
     g_platform.start();
     g_platform.cmd(.{ .set_dictation_binding = model.settings.dictation_binding });
     g_platform.cmd(.{ .set_paste_last_binding = model.settings.paste_last_binding });
+    g_platform.cmd(.{ .set_hud_placement = model.settings.hud_placement });
     // Reflect the real TCC state on the onboarding screen from the first frame
     // (the .permission events land in handlePlatform → model.perms).
     g_platform.cmd(.check_permissions);
@@ -621,10 +861,12 @@ fn handlePlatform(model: *Model, fx: *Effects, ev: contracts.PlatformEvent) void
                 .dictation => {
                     model.settings.dictation_binding = b;
                     g_platform.cmd(.{ .set_dictation_binding = b });
+                    persistSettings(model, fx);
                 },
                 .paste_last => {
                     model.settings.paste_last_binding = b;
                     g_platform.cmd(.{ .set_paste_last_binding = b });
+                    persistSettings(model, fx);
                 },
                 .none => {},
             }
@@ -852,15 +1094,17 @@ fn onInjectDone(model: *Model, fx: *Effects, outcome: contracts.InjectOutcome) v
     g_platform.cmd(.{ .hud = session.hudAfterInject(outcome) });
     // Disarm Esc after the shim's ~600 ms ✓ flash (see scheduleHudHide).
     if (outcome == .injected) scheduleHudHide(success_hud_ms);
-    recordHistory(model, outcome);
+    recordHistory(model, fx, outcome);
 }
 
-/// Update the live stats the main window shows. Only counts words that were
-/// actually inserted. JSONL persistence + populating the visible history list
-/// are documented follow-ons.
-fn recordHistory(model: *Model, outcome: contracts.InjectOutcome) void {
+/// Record a completed dictation: append its JSONL line to the mirror, rebuild
+/// the visible ring + stats from the mirror (display always matches disk),
+/// and flush the file. Only successfully-inserted dictations count.
+fn recordHistory(model: *Model, fx: *Effects, outcome: contracts.InjectOutcome) void {
     if (!model.settings.history_enabled or outcome != .injected) return;
-    model.stats.total_words += session.history.wordsIn(g_session.finalText());
+    appendHistoryLine();
+    buildHistory(model, g_hist_bytes[0..g_hist_len]);
+    persistHistory(fx);
 }
 
 pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
@@ -878,8 +1122,14 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         },
 
         // ---- transcription ----
-        .set_mode_cloud => model.settings.stt_mode = .cloud,
-        .set_mode_local => model.settings.stt_mode = .local,
+        .set_mode_cloud => {
+            model.settings.stt_mode = .cloud;
+            persistSettings(model, fx);
+        },
+        .set_mode_local => {
+            model.settings.stt_mode = .local;
+            persistSettings(model, fx);
+        },
         .toggle_cloud_engine => model.open_picker = if (model.open_picker == .cloud_engine) .none else .cloud_engine,
         .toggle_cloud_model => model.open_picker = if (model.open_picker == .cloud_model) .none else .cloud_model,
         .close_picker => model.open_picker = .none,
@@ -887,12 +1137,17 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.settings.cloud_engine = e;
             model.settings.cloud_model = firstCloudModel(e);
             model.open_picker = .none;
+            persistSettings(model, fx);
         },
         .pick_cloud_model => |id| {
             model.settings.cloud_model = contracts.Buf(64).init(id);
             model.open_picker = .none;
+            persistSettings(model, fx);
         },
-        .pick_local_model => |id| model.settings.local_model = contracts.Buf(64).init(id),
+        .pick_local_model => |id| {
+            model.settings.local_model = contracts.Buf(64).init(id);
+            persistSettings(model, fx);
+        },
         // Kick off a REAL download on a worker thread; its progress/terminal
         // events stream back through g_bus (seq 0) → handleEngine. Real bytes,
         // real percent, real "Installed" — never a faked animation.
@@ -905,20 +1160,41 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.settings.formatter_engine = e;
             model.settings.formatter_model = firstFormatterModel(e);
             model.open_picker = .none;
+            persistSettings(model, fx);
         },
         .pick_formatter_model => |id| {
             model.settings.formatter_model = contracts.Buf(64).init(id);
             model.open_picker = .none;
+            persistSettings(model, fx);
         },
-        .toggle_formatter_enabled => model.settings.formatter_enabled = !model.settings.formatter_enabled,
+        .toggle_formatter_enabled => {
+            model.settings.formatter_enabled = !model.settings.formatter_enabled;
+            persistSettings(model, fx);
+        },
 
         // ---- behavior ----
-        .toggle_launch_login => model.settings.launch_at_login = !model.settings.launch_at_login,
-        .toggle_history => model.settings.history_enabled = !model.settings.history_enabled,
-        .toggle_offline_fallback => model.settings.offline_fallback_to_local = !model.settings.offline_fallback_to_local,
+        .toggle_launch_login => {
+            model.settings.launch_at_login = !model.settings.launch_at_login;
+            persistSettings(model, fx);
+        },
+        .toggle_history => {
+            model.settings.history_enabled = !model.settings.history_enabled;
+            persistSettings(model, fx);
+        },
+        .toggle_offline_fallback => {
+            model.settings.offline_fallback_to_local = !model.settings.offline_fallback_to_local;
+            persistSettings(model, fx);
+        },
+        .set_hud_placement => |p| {
+            model.settings.hud_placement = p;
+            g_platform.cmd(.{ .set_hud_placement = p }); // live re-anchor if showing
+            persistSettings(model, fx);
+        },
         .clear_history => {
-            for (&model.history) |*e| e.deleted = true;
+            g_hist_len = 0;
+            model.history_len = 0;
             model.stats = .{};
+            persistHistory(fx);
         },
 
         // ---- API keys ----
@@ -933,9 +1209,13 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
                 const idx = ui.providerIndex(model.key_edit);
                 const tail = draft[draft.len - @min(draft.len, 4) ..];
                 model.key_states[idx] = .{ .saved = true, .last4 = contracts.Buf(4).init(tail), .test_state = .idle };
-                // Cache the real key so the engine can use it this session
-                // (Keychain persist across restarts is a follow-on).
+                // Cache for this session's requests AND persist to the
+                // Keychain (hydrateKeychain restores both at next boot).
                 g_keys[idx] = contracts.Buf(256).init(draft);
+                if (!@import("builtin").is_test) {
+                    const store = session.keys.Store(session.platform.keychain.Runtime){ .runtime = &g_keychain };
+                    store.set(model.key_edit, draft) catch std.log.warn("keychain save failed for {s}", .{@tagName(model.key_edit)});
+                }
                 model.key_draft.clear();
             }
         },
@@ -963,8 +1243,12 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             .on_result = Effects.clipboardMsg(.clip),
         }),
         .delete_entry => |id| {
-            for (&model.history) |*e| {
-                if (e.id == id) e.deleted = true;
+            // Delete = remove the line from the mirror, rebuild, flush — the
+            // display and the file can never disagree.
+            if (model.entryTs(id)) |ts| {
+                removeHistoryLine(ts);
+                buildHistory(model, g_hist_bytes[0..g_hist_len]);
+                persistHistory(fx);
             }
         },
 
@@ -972,6 +1256,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         .onboarding_finish => {
             model.settings.onboarding_done = true;
             model.route = .main;
+            persistSettings(model, fx); // never see onboarding twice
         },
         .open_perm => |kind| {
             // Open the right System Settings privacy pane; the actual grant
@@ -1004,7 +1289,11 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         // P2b download progress feeds the local model manager rows (fast-path
         // delivery; the poll drain routes through handleEngine's hoisted arm).
         .download => |ev| applyDownload(model, ev),
-        .stt, .fmt, .fmt_fetch, .fmt_line, .clip, .file_io => {},
+        // Persistence save terminals: nothing to fold back into the model
+        // (the model already changed before the write) — just surface failures.
+        .file_io => |res| if (res.outcome != .ok)
+            std.log.warn("persist write failed (key {d}): {t}", .{ res.key, res.outcome }),
+        .stt, .fmt, .fmt_fetch, .fmt_line, .clip => {},
     }
 }
 

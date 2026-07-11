@@ -82,6 +82,92 @@ pub fn cardOrigin(screen: Rect, card_w: f64, card_h: f64, pill_y: f64, pill_h: f
     };
 }
 
+// ------------------------------------------------ notch geometry (pure, tested)
+// The notch overlay: pure-black wings extending the physical camera housing,
+// with the fallback card / error message expanding as a dropdown below it.
+// The shim feeds raw NSScreen facts (frame, safeAreaInsets.top, auxiliary-area
+// widths); ALL layout math lives here so it stays unit-tested.
+
+/// HUD placement preference (wire ints; mirrors contracts.HudPlacement and the
+/// shim's gPlacement): what the user picked in Settings → Behavior.
+pub const Placement = enum(c_int) { auto = 0, notch = 1, bottom = 2 };
+
+/// Resolved layout mode for one show (mirrors the shim's gHudMode).
+pub const Mode = enum(c_int) { bottom = 0, notch = 1 };
+
+/// True only when the screen reports a real camera housing. The aux-width
+/// guards follow NotchDrop: some configurations report a non-zero safe-area
+/// top with zero-width auxiliary areas — treat those as no-notch.
+pub fn hasNotch(safe_top: f64, aux_left_w: f64, aux_right_w: f64) bool {
+    return safe_top > 0 and aux_left_w > 0 and aux_right_w > 0;
+}
+
+/// Physical notch rect in Cocoa global coords (the de-facto standard formula
+/// used by boring.notch / NotchDrop / DynamicNotchKit): width = screen width
+/// minus both auxiliary areas, horizontally centered, flush with the top edge.
+pub fn notchRect(screen: Rect, safe_top: f64, aux_left_w: f64, aux_right_w: f64) Rect {
+    const w = screen.w - aux_left_w - aux_right_w;
+    return .{
+        .x = screen.x + (screen.w - w) / 2,
+        .y = screen.y + screen.h - safe_top,
+        .w = w,
+        .h = safe_top,
+    };
+}
+
+/// The notch overlay's full layout for one show. `panel` is the NSPanel frame
+/// in Cocoa GLOBAL coords (fixed per show, sized for the largest state, top
+/// edge flush with the screen top). The other rects are VIEW-LOCAL
+/// (bottom-left origin, non-flipped — matching the shim's isFlipped == NO):
+/// `shape` is the black slab strip (wings + notch) hugging the top of the
+/// view, `left_wing` hosts the bars/spinner/check, and `dropdown` is the
+/// card/error extension directly below the shape.
+pub const NotchLayout = struct {
+    panel: Rect,
+    shape: Rect,
+    left_wing: Rect,
+    dropdown: Rect,
+};
+
+/// null when the screen has no real notch (caller falls back to the bottom
+/// pill). Panel width = notch + a wing each side; height = notch + dropdown.
+pub fn notchLayout(
+    screen: Rect,
+    safe_top: f64,
+    aux_left_w: f64,
+    aux_right_w: f64,
+    wing_w: f64,
+    card_h: f64,
+) ?NotchLayout {
+    if (!hasNotch(safe_top, aux_left_w, aux_right_w)) return null;
+    const notch = notchRect(screen, safe_top, aux_left_w, aux_right_w);
+    const pw = notch.w + 2 * wing_w;
+    const ph = notch.h + card_h;
+    return .{
+        .panel = .{ .x = notch.x - wing_w, .y = screen.y + screen.h - ph, .w = pw, .h = ph },
+        .shape = .{ .x = 0, .y = card_h, .w = pw, .h = notch.h },
+        .left_wing = .{ .x = 0, .y = card_h, .w = wing_w, .h = notch.h },
+        .dropdown = .{ .x = 0, .y = 0, .w = pw, .h = card_h },
+    };
+}
+
+/// Which layout runs this show. `target_is_notched` = the screen owning the
+/// frontmost window IS the notched built-in; `builtin_has_notch` = a notched
+/// built-in display exists at all.
+/// - .bottom → always the bottom pill (user's explicit choice).
+/// - .notch  → the notch overlay whenever a notched built-in exists (drawn on
+///             the built-in even if the frontmost window is elsewhere), else
+///             bottom.
+/// - .auto   → notch only when dictating INTO the notched screen; a frontmost
+///             window on an external display keeps the bottom pill there.
+pub fn resolveMode(placement: Placement, target_is_notched: bool, builtin_has_notch: bool) Mode {
+    return switch (placement) {
+        .bottom => .bottom,
+        .notch => if (builtin_has_notch) .notch else .bottom,
+        .auto => if (target_is_notched) .notch else .bottom,
+    };
+}
+
 /// Theme adapters: the shim (Obj-C, can't import Zig) draws the HUD straight
 /// from theme.zig tokens through these — one source of truth, so a P4 token
 /// change reaches the pill/card with no shim edit.
@@ -94,6 +180,7 @@ export fn shriflow_theme_color(token: c_int, r: *f64, g: *f64, b: *f64, a: *f64)
         4 => theme.hud_confirm,
         5 => theme.hud_wave,
         6 => theme.hud_error,
+        7 => theme.hud_notch_bg,
         else => theme.hud_bg,
     };
     r.* = c.r;
@@ -118,6 +205,16 @@ export fn shriflow_theme_metric(id: c_int) callconv(.c) f64 {
         11 => theme.chip_diameter,
         12 => theme.chip_pad,
         13 => theme.wave_inner_pad,
+        // Notch overlay (append-only; mirror panel_shim.m M_NOTCH_*).
+        14 => theme.notch_wing_w,
+        15 => theme.notch_bottom_radius,
+        16 => @as(f64, @floatFromInt(theme.notch_bar_count)),
+        17 => theme.notch_bar_w,
+        18 => theme.notch_bar_min_h,
+        19 => theme.notch_bar_max_h,
+        20 => theme.notch_wave_inner_pad,
+        21 => theme.notch_card_h,
+        22 => theme.notch_card_radius,
         else => 0,
     };
 }
@@ -146,6 +243,70 @@ export fn shriflow_panel_pill_origin(
     const origin = bottomCenterOrigin(screen, pill_w, pill_h, bottom_margin);
     out_x.* = origin.x;
     out_y.* = origin.y;
+}
+
+/// Which screen (index into the same flat [x,y,w,h]×n list the shim already
+/// builds) owns the frontmost-window center. Thin wrapper over pickScreen so
+/// the shim's notch path and pill path agree on screen selection.
+export fn shriflow_panel_pick_screen(
+    screens: [*]const f64,
+    n: usize,
+    center_x: f64,
+    center_y: f64,
+) callconv(.c) c_int {
+    var buf: [8]Rect = undefined;
+    const count = @min(n, buf.len);
+    for (0..count) |i| {
+        buf[i] = .{ .x = screens[i * 4], .y = screens[i * 4 + 1], .w = screens[i * 4 + 2], .h = screens[i * 4 + 3] };
+    }
+    return @intCast(pickScreen(.{ .x = center_x, .y = center_y }, buf[0..count]));
+}
+
+/// resolveMode over the wire (ints mirror Placement/Mode).
+export fn shriflow_panel_resolve_mode(
+    placement: c_int,
+    target_is_notched: c_int,
+    builtin_has_notch: c_int,
+) callconv(.c) c_int {
+    const p: Placement = switch (placement) {
+        1 => .notch,
+        2 => .bottom,
+        else => .auto,
+    };
+    return @intFromEnum(resolveMode(p, target_is_notched != 0, builtin_has_notch != 0));
+}
+
+/// notchLayout over the wire: `out` receives 16 doubles — panel, shape,
+/// left_wing, dropdown, each as {x,y,w,h}. Returns 1 when the screen has a
+/// real notch (out is filled), 0 when the caller must fall back to bottom.
+export fn shriflow_panel_notch_layout(
+    sx: f64,
+    sy: f64,
+    sw: f64,
+    sh: f64,
+    safe_top: f64,
+    aux_left_w: f64,
+    aux_right_w: f64,
+    wing_w: f64,
+    card_h: f64,
+    out: [*]f64,
+) callconv(.c) c_int {
+    const layout = notchLayout(
+        .{ .x = sx, .y = sy, .w = sw, .h = sh },
+        safe_top,
+        aux_left_w,
+        aux_right_w,
+        wing_w,
+        card_h,
+    ) orelse return 0;
+    const rects = [4]Rect{ layout.panel, layout.shape, layout.left_wing, layout.dropdown };
+    for (rects, 0..) |r, i| {
+        out[i * 4 + 0] = r.x;
+        out[i * 4 + 1] = r.y;
+        out[i * 4 + 2] = r.w;
+        out[i * 4 + 3] = r.h;
+    }
+    return 1;
 }
 
 // --------------------------------------------- wave / equalizer bar math
@@ -199,6 +360,7 @@ const HudActionCb = *const fn (ctx: ?*anyopaque, action: c_int) callconv(.c) voi
 extern fn shriflow_hud_apply(state: c_int, text: [*]const u8, text_len: usize, hint_no_target: c_int) void;
 extern fn shriflow_hud_set_level(rms: f32) void;
 extern fn shriflow_hud_set_action_cb(cb: HudActionCb, ctx: ?*anyopaque) void;
+extern fn shriflow_hud_set_placement(placement: c_int) void;
 
 // ------------------------------------------------------------------- driver
 
@@ -238,6 +400,16 @@ pub const Panel = struct {
     /// Feed one RMS sample to the waveform (called on each `.audio_level`).
     pub fn level(_: *Panel, rms: f32) void {
         shriflow_hud_set_level(rms);
+    }
+
+    /// Push the user's placement preference (Settings → Behavior) to the shim.
+    /// Applied immediately if the HUD is visible, else at the next show.
+    pub fn setPlacement(_: *Panel, p: contracts.HudPlacement) void {
+        shriflow_hud_set_placement(switch (p) {
+            .auto => 0,
+            .notch => 1,
+            .bottom => 2,
+        });
     }
 
     fn onAction(ctx: ?*anyopaque, action: c_int) callconv(.c) void {
@@ -316,6 +488,66 @@ test "barHeight: endpoints map to min/max, midpoint interpolates, clamps" {
     try std.testing.expectEqual(@as(f64, 17), barHeight(0.5, 6, 28)); // linear midpoint
     try std.testing.expectEqual(@as(f64, 6), barHeight(-1, 6, 28)); // clamped low
     try std.testing.expectEqual(@as(f64, 28), barHeight(2, 6, 28)); // clamped high
+}
+
+test "hasNotch: requires a positive safe top AND both aux areas" {
+    try std.testing.expect(hasNotch(32, 656, 656));
+    try std.testing.expect(!hasNotch(0, 656, 656)); // no housing
+    try std.testing.expect(!hasNotch(32, 0, 656)); // NotchDrop guard: zero-width aux
+    try std.testing.expect(!hasNotch(32, 656, 0));
+    try std.testing.expect(!hasNotch(0, 0, 0)); // external display
+}
+
+test "notchRect: the de-facto standard formula on a 14-inch MBP" {
+    // 1512×982 default scaled resolution, 32pt housing, 656pt aux each side.
+    const r = notchRect(.{ .x = 0, .y = 0, .w = 1512, .h = 982 }, 32, 656, 656);
+    try std.testing.expectEqual(@as(f64, 656), r.x);
+    try std.testing.expectEqual(@as(f64, 950), r.y);
+    try std.testing.expectEqual(@as(f64, 200), r.w);
+    try std.testing.expectEqual(@as(f64, 32), r.h);
+}
+
+test "notchLayout: top-flush panel centered on the notch, dropdown below" {
+    const screen = Rect{ .x = 0, .y = 0, .w = 1512, .h = 982 };
+    const l = notchLayout(screen, 32, 656, 656, 44, 132).?;
+    // Panel: notch + a wing each side, top edge flush with the screen top.
+    try std.testing.expectEqual(@as(f64, 200 + 88), l.panel.w);
+    try std.testing.expectEqual(@as(f64, 32 + 132), l.panel.h);
+    try std.testing.expectEqual(@as(f64, 656 - 44), l.panel.x);
+    try std.testing.expectEqual(screen.y + screen.h, l.panel.y + l.panel.h);
+    // View-local: shape strip hugs the top, dropdown sits directly below it,
+    // both full width; the left wing occupies the shape's left edge.
+    try std.testing.expectEqual(@as(f64, 132), l.shape.y);
+    try std.testing.expectEqual(l.panel.w, l.shape.w);
+    try std.testing.expectEqual(@as(f64, 32), l.shape.h);
+    try std.testing.expectEqual(@as(f64, 0), l.dropdown.y);
+    try std.testing.expectEqual(l.panel.w, l.dropdown.w);
+    try std.testing.expectEqual(l.shape.y, l.dropdown.y + l.dropdown.h);
+    try std.testing.expectEqual(@as(f64, 44), l.left_wing.w);
+    try std.testing.expectEqual(l.shape.y, l.left_wing.y);
+    // No notch → null (bottom fallback).
+    try std.testing.expect(notchLayout(screen, 0, 0, 0, 44, 132) == null);
+}
+
+test "notchLayout: respects a non-zero screen origin (second display coords)" {
+    const screen = Rect{ .x = 1512, .y = -200, .w = 1512, .h = 982 };
+    const l = notchLayout(screen, 32, 656, 656, 44, 132).?;
+    try std.testing.expectEqual(@as(f64, 1512 + 656 - 44), l.panel.x);
+    try std.testing.expectEqual(screen.y + screen.h, l.panel.y + l.panel.h);
+}
+
+test "resolveMode: full placement matrix" {
+    // bottom → always bottom.
+    try std.testing.expectEqual(Mode.bottom, resolveMode(.bottom, true, true));
+    try std.testing.expectEqual(Mode.bottom, resolveMode(.bottom, false, false));
+    // notch → notch whenever a notched built-in exists, else bottom.
+    try std.testing.expectEqual(Mode.notch, resolveMode(.notch, true, true));
+    try std.testing.expectEqual(Mode.notch, resolveMode(.notch, false, true)); // frontmost external
+    try std.testing.expectEqual(Mode.bottom, resolveMode(.notch, false, false)); // no housing anywhere
+    // auto → notch only when dictating INTO the notched screen.
+    try std.testing.expectEqual(Mode.notch, resolveMode(.auto, true, true));
+    try std.testing.expectEqual(Mode.bottom, resolveMode(.auto, false, true)); // external target keeps bottom
+    try std.testing.expectEqual(Mode.bottom, resolveMode(.auto, false, false));
 }
 
 test "barX: fits the span, uniform gaps, symmetric about the center" {

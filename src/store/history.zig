@@ -98,6 +98,55 @@ pub fn parseRow(alloc: std.mem.Allocator, line: []const u8) ?Row {
     };
 }
 
+/// Absolute history path under the app support dir. Caller owns the memory.
+pub fn historyPath(alloc: std.mem.Allocator, app_support_dir: []const u8) ![]u8 {
+    return std.fs.path.join(alloc, &.{ app_support_dir, contracts.app_dir_name, history_file });
+}
+
+fn strField(o: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    return switch (o.get(name) orelse return null) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+/// Display-ready view of one JSONL line: the numeric Row plus the text fields
+/// the visible history list needs, copied into fixed bufs (returned by value,
+/// no lifetime ties to the parser). Full text stays in the line; the display
+/// copy is capped at 1024 bytes.
+pub const Entry = struct {
+    row: Row,
+    engine: contracts.EngineId = .groq,
+    outcome: contracts.InjectOutcome = .injected,
+    app_bundle_id: contracts.Buf(128) = .{},
+    text: contracts.Buf(1024) = .{},
+};
+
+/// Parse one JSONL line into a display Entry; null on malformed/blank lines
+/// (a torn final line after a crash is skipped, not fatal).
+pub fn parseEntry(alloc: std.mem.Allocator, line: []const u8) ?Entry {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{}) catch return null;
+    defer parsed.deinit();
+    const o = getObj(parsed.value) orelse return null;
+    const ts = intField(o, "ts_ms") orelse return null;
+    var e = Entry{ .row = .{
+        .ts_ms = ts,
+        .duration_ms = std.math.cast(u32, intField(o, "duration_ms") orelse 0) orelse 0,
+        .words = std.math.cast(u32, intField(o, "words") orelse 0) orelse 0,
+    } };
+    if (strField(o, "engine")) |s| {
+        if (std.meta.stringToEnum(contracts.EngineId, s)) |eng| e.engine = eng;
+    }
+    if (strField(o, "outcome")) |s| {
+        if (std.meta.stringToEnum(contracts.InjectOutcome, s)) |oc| e.outcome = oc;
+    }
+    if (strField(o, "app_bundle_id")) |s| e.app_bundle_id = contracts.Buf(128).init(s);
+    if (strField(o, "text")) |s| e.text = contracts.Buf(1024).init(s);
+    return e;
+}
+
 // ------------------------------------------------------------- stats
 
 /// Streaming accumulator over rows — fold the whole JSONL file through it in
@@ -180,6 +229,33 @@ test "record json roundtrips through parseRow" {
     try std.testing.expectEqual(@as(i64, 1_700_000_000_000), parsed.ts_ms);
     try std.testing.expectEqual(@as(u32, 12), parsed.words);
     try std.testing.expectEqual(@as(u32, 4200), parsed.duration_ms);
+}
+
+test "record json roundtrips through parseEntry with text and app" {
+    const a = std.testing.allocator;
+    var r = HistoryRecord{ .ts_ms = 1_700_000_000_000, .duration_ms = 4200, .words = 12, .engine = .whispercpp, .text = "ship the notch overlay" };
+    r.app_bundle_id = contracts.Buf(128).init("com.apple.TextEdit");
+
+    const line = try recordToJson(a, &r);
+    defer a.free(line);
+
+    const e = parseEntry(a, line).?;
+    try std.testing.expectEqual(@as(i64, 1_700_000_000_000), e.row.ts_ms);
+    try std.testing.expectEqual(@as(u32, 12), e.row.words);
+    try std.testing.expectEqual(contracts.EngineId.whispercpp, e.engine);
+    try std.testing.expectEqualStrings("ship the notch overlay", e.text.slice());
+    try std.testing.expectEqualStrings("com.apple.TextEdit", e.app_bundle_id.slice());
+
+    // Malformed / torn lines are skipped, never fatal.
+    try std.testing.expect(parseEntry(a, "{\"ts_ms\":17000000,\"tex") == null);
+    try std.testing.expect(parseEntry(a, "   \n") == null);
+}
+
+test "history path join under the app support dir" {
+    const a = std.testing.allocator;
+    const p = try historyPath(a, "/Users/x/Library/Application Support");
+    defer a.free(p);
+    try std.testing.expect(std.mem.endsWith(u8, p, "Shriflow/history.jsonl"));
 }
 
 test "parseRow skips malformed / blank lines" {

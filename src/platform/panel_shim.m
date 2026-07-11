@@ -36,6 +36,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <AudioUnit/AudioUnit.h>
 #import <CoreAudio/CoreAudio.h>
+#import <Security/Security.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -86,12 +87,42 @@ __attribute__((weak)) double shriflow_bar_x(double left, double right, int n, do
     (void)i;
     return left;
 }
+__attribute__((weak)) int shriflow_panel_pick_screen(const double *screens, size_t n, double cx, double cy) {
+    (void)screens;
+    (void)n;
+    (void)cx;
+    (void)cy;
+    return 0;
+}
+__attribute__((weak)) int shriflow_panel_resolve_mode(int placement, int target_is_notched, int builtin_has_notch) {
+    (void)placement;
+    (void)target_is_notched;
+    (void)builtin_has_notch;
+    return 0;
+}
+__attribute__((weak)) int shriflow_panel_notch_layout(double sx, double sy, double sw, double sh,
+                                                       double safe_top, double aux_left_w, double aux_right_w,
+                                                       double wing_w, double card_h, double *out) {
+    (void)sx;
+    (void)sy;
+    (void)sw;
+    (void)sh;
+    (void)safe_top;
+    (void)aux_left_w;
+    (void)aux_right_w;
+    (void)wing_w;
+    (void)card_h;
+    (void)out;
+    return 0;
+}
 
 // Theme metric ids (mirror panel.zig shriflow_theme_metric).
 enum { M_PILL_W = 0, M_PILL_H = 1, M_BOTTOM_MARGIN = 2, M_CARD_W = 3, M_CARD_H = 4, M_RADIUS_PILL = 5, M_RADIUS_CARD = 6,
-       M_WAVE_BARS = 7, M_WAVE_BAR_W = 8, M_WAVE_MIN_H = 9, M_WAVE_MAX_H = 10, M_CHIP_DIAM = 11, M_CHIP_PAD = 12, M_WAVE_INNER_PAD = 13 };
+       M_WAVE_BARS = 7, M_WAVE_BAR_W = 8, M_WAVE_MIN_H = 9, M_WAVE_MAX_H = 10, M_CHIP_DIAM = 11, M_CHIP_PAD = 12, M_WAVE_INNER_PAD = 13,
+       M_NOTCH_WING_W = 14, M_NOTCH_BOTTOM_RADIUS = 15, M_NOTCH_BAR_COUNT = 16, M_NOTCH_BAR_W = 17, M_NOTCH_BAR_MIN_H = 18,
+       M_NOTCH_BAR_MAX_H = 19, M_NOTCH_WAVE_INNER_PAD = 20, M_NOTCH_CARD_H = 21, M_NOTCH_CARD_RADIUS = 22 };
 // Theme color tokens.
-enum { C_BG = 0, C_TEXT = 1, C_MUTED = 2, C_CANCEL = 3, C_CONFIRM = 4, C_WAVE = 5, C_ERROR = 6 };
+enum { C_BG = 0, C_TEXT = 1, C_MUTED = 2, C_CANCEL = 3, C_CONFIRM = 4, C_WAVE = 5, C_ERROR = 6, C_NOTCH_BG = 7 };
 // HUD wire states (mirror panel.zig WireState).
 enum { HUD_HIDDEN = 0, HUD_RECORDING = 1, HUD_PROCESSING = 2, HUD_SUCCESS = 3, HUD_ERROR = 4, HUD_CARD = 5 };
 // Panel actions (mirror contracts.PanelAction ordering).
@@ -147,6 +178,70 @@ size_t shriflow_frontmost_app_name(char *buf, size_t cap) {
     @autoreleasepool {
         NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
         return copy_out(app.localizedName, buf, cap);
+    }
+}
+
+// ==================================================== keychain (API keys)
+// Generic-password items, service = contracts.keychain_service. Flat C entry
+// points; src/platform/keychain.zig wraps them into the duck-typed Runtime
+// that store/keys.zig's Store expects. Keys never touch settings.json/logs.
+
+static NSString *const kShriflowKeychainService = @"com.shriflow.app";
+
+static NSMutableDictionary *keychain_query(const char *account, size_t account_len) {
+    NSString *acct = [[NSString alloc] initWithBytes:account length:account_len encoding:NSUTF8StringEncoding];
+    if (acct == nil) return nil;
+    return [NSMutableDictionary dictionaryWithDictionary:@{
+        (__bridge NSString *)kSecClass : (__bridge NSString *)kSecClassGenericPassword,
+        (__bridge NSString *)kSecAttrService : kShriflowKeychainService,
+        (__bridge NSString *)kSecAttrAccount : acct,
+    }];
+}
+
+// 0 ok, <0 = -OSStatus of the failing call.
+int shriflow_keychain_set(const char *account, size_t account_len,
+                          const uint8_t *secret, size_t secret_len) {
+    @autoreleasepool {
+        NSMutableDictionary *q = keychain_query(account, account_len);
+        if (q == nil) return -1;
+        NSData *data = [NSData dataWithBytes:secret length:secret_len];
+        NSDictionary *update = @{(__bridge NSString *)kSecValueData : data};
+        OSStatus st = SecItemUpdate((__bridge CFDictionaryRef)q, (__bridge CFDictionaryRef)update);
+        if (st == errSecItemNotFound) {
+            [q addEntriesFromDictionary:update];
+            st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+        }
+        return st == errSecSuccess ? 0 : (int)-st;
+    }
+}
+
+// >=0 bytes copied into out, -1 not-found, -2 other error / truncation.
+long shriflow_keychain_get(const char *account, size_t account_len,
+                           uint8_t *out, size_t out_cap) {
+    @autoreleasepool {
+        NSMutableDictionary *q = keychain_query(account, account_len);
+        if (q == nil) return -2;
+        q[(__bridge NSString *)kSecReturnData] = @YES;
+        q[(__bridge NSString *)kSecMatchLimit] = (__bridge NSString *)kSecMatchLimitOne;
+        CFTypeRef result = NULL;
+        OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &result);
+        if (st == errSecItemNotFound) return -1;
+        if (st != errSecSuccess || result == NULL) return -2;
+        NSData *data = CFBridgingRelease(result);
+        if (data.length > out_cap) return -2;
+        memcpy(out, data.bytes, data.length);
+        return (long)data.length;
+    }
+}
+
+// 0 ok (including already absent), <0 = -OSStatus.
+int shriflow_keychain_delete(const char *account, size_t account_len) {
+    @autoreleasepool {
+        NSMutableDictionary *q = keychain_query(account, account_len);
+        if (q == nil) return -1;
+        OSStatus st = SecItemDelete((__bridge CFDictionaryRef)q);
+        if (st == errSecSuccess || st == errSecItemNotFound) return 0;
+        return (int)-st;
     }
 }
 
@@ -271,13 +366,21 @@ static double gSpinnerPhase;
 static void (*gActionCb)(void *, int);
 static void *gActionCtx;
 
+// Placement preference (0 auto, 1 notch, 2 bottom — mirrors panel.zig
+// Placement) and the mode resolved from it per show (0 bottom, 1 notch).
+static int gPlacement = 0;
+static int gHudMode = 0;
+// Notch layout rects (view-local, from shriflow_panel_notch_layout).
+static NSRect gNotchShape, gNotchWing, gNotchDropdown;
+
 // Interactive rects (in view coords), recomputed each draw for hit-testing.
 static NSRect gCancelRect, gConfirmRect, gCopyRect, gDismissRect;
 
-// Active wave-bar count: theme-driven, capped by the gBars[] backing store and
-// floored at 1. The set_level / hud_tick / draw paths all read it so they agree.
+// Active wave-bar count: theme-driven per layout mode (10 thick bars in the
+// bottom pill, 5 small ones in the notch wing), capped by the gBars[] backing
+// store and floored at 1. set_level / hud_tick / draw all read it so they agree.
 static int hud_bar_count(void) {
-    int n = (int)shriflow_theme_metric(M_WAVE_BARS);
+    int n = (int)shriflow_theme_metric(gHudMode == 1 ? M_NOTCH_BAR_COUNT : M_WAVE_BARS);
     if (n > 16) n = 16;
     if (n < 1) n = 1;
     return n;
@@ -319,6 +422,12 @@ static void hud_fire(int action) {
     [[NSColor clearColor] set];
     NSRectFill(self.bounds);
     if (gHudState == HUD_HIDDEN) return;
+
+    // Notch overlay (mode resolved per show in hud_position).
+    if (gHudMode == 1) {
+        [self drawNotch];
+        return;
+    }
 
     const double pillW = shriflow_theme_metric(M_PILL_W);
     const double pillH = shriflow_theme_metric(M_PILL_H);
@@ -412,6 +521,92 @@ static void hud_fire(int action) {
     [self drawGlyph:@"✕" at:NSMakePoint(NSMidX(gDismissRect), NSMidY(gDismissRect)) color:themeColor(C_MUTED)];
 }
 
+// One black body for the notch overlay: square TOP corners (flush with the
+// screen edge, merging into the physical housing) and rounded BOTTOM corners
+// only — the standard notch-app silhouette.
+- (NSBezierPath *)notchBodyPath:(NSRect)r bottomRadius:(CGFloat)rad {
+    const CGFloat x0 = NSMinX(r), x1 = NSMaxX(r), y0 = NSMinY(r), y1 = NSMaxY(r);
+    NSBezierPath *p = [NSBezierPath bezierPath];
+    [p moveToPoint:NSMakePoint(x0, y1)];                       // top-left (square)
+    [p lineToPoint:NSMakePoint(x0, y0 + rad)];                 // down the left edge
+    [p appendBezierPathWithArcWithCenter:NSMakePoint(x0 + rad, y0 + rad)
+                                  radius:rad startAngle:180 endAngle:270];
+    [p lineToPoint:NSMakePoint(x1 - rad, y0)];                 // across the bottom
+    [p appendBezierPathWithArcWithCenter:NSMakePoint(x1 - rad, y0 + rad)
+                                  radius:rad startAngle:270 endAngle:360];
+    [p lineToPoint:NSMakePoint(x1, y1)];                       // up the right edge
+    [p closePath];                                             // along the top
+    return p;
+}
+
+// The notch overlay: pure-black wings extending the camera housing. Recording
+// ripples a small equalizer in the LEFT wing; processing spins there; success
+// flashes a ✓. The fallback card / error message expands as a dropdown BELOW
+// the notch (one merged black shape). No chips: Esc cancels, release confirms,
+// and every click on the closed shape falls through (rects stay zeroed).
+- (void)drawNotch {
+    gCancelRect = NSZeroRect;
+    gConfirmRect = NSZeroRect;
+    gCopyRect = NSZeroRect;
+    gDismissRect = NSZeroRect;
+
+    const BOOL open = (gHudState == HUD_CARD || gHudState == HUD_ERROR);
+    const CGFloat rad = shriflow_theme_metric(open ? M_NOTCH_CARD_RADIUS : M_NOTCH_BOTTOM_RADIUS);
+    NSRect body = open ? NSUnionRect(gNotchShape, gNotchDropdown) : gNotchShape;
+    [themeColor(C_NOTCH_BG) set];
+    [[self notchBodyPath:body bottomRadius:rad] fill];
+
+    const NSPoint wingMid = NSMakePoint(NSMidX(gNotchWing), NSMidY(gNotchWing));
+    switch (gHudState) {
+        case HUD_RECORDING: {
+            const CGFloat pad = shriflow_theme_metric(M_NOTCH_WAVE_INNER_PAD);
+            [self drawBarsFrom:NSMinX(gNotchWing) + pad
+                            to:NSMaxX(gNotchWing) - pad
+                           mid:wingMid.y
+                          barW:shriflow_theme_metric(M_NOTCH_BAR_W)
+                          minH:shriflow_theme_metric(M_NOTCH_BAR_MIN_H)
+                          maxH:shriflow_theme_metric(M_NOTCH_BAR_MAX_H)];
+            break;
+        }
+        case HUD_PROCESSING:
+            [self drawSpinnerAt:wingMid radius:8];
+            break;
+        case HUD_SUCCESS:
+            [self drawCheckAt:wingMid size:6 width:2.0 color:themeColor(C_CONFIRM)];
+            break;
+        case HUD_ERROR: {
+            const NSRect d = gNotchDropdown;
+            [self drawGlyph:@"⚠" at:NSMakePoint(NSMinX(d) + 24, NSMaxY(d) - 20) color:themeColor(C_ERROR)];
+            [self drawText:(gHudText ?: @"Error")
+                        in:NSMakeRect(NSMinX(d) + 40, NSMinY(d) + 12, d.size.width - 56, d.size.height - 28)
+                     color:[NSColor whiteColor] size:13 align:NSTextAlignmentLeft];
+            break;
+        }
+        case HUD_CARD: {
+            const NSRect d = gNotchDropdown;
+            NSString *hint = gHintNoTarget ? @"Select a text field, then dictate" : @"Copied to clipboard";
+            [self drawText:hint
+                        in:NSMakeRect(NSMinX(d) + 16, NSMaxY(d) - 30, d.size.width - 60, 20)
+                     color:themeColor(C_MUTED) size:12 align:NSTextAlignmentLeft];
+            [self drawText:(gHudText ?: @"")
+                        in:NSMakeRect(NSMinX(d) + 16, NSMinY(d) + 44, d.size.width - 32, d.size.height - 80)
+                     color:[NSColor whiteColor] size:13 align:NSTextAlignmentLeft];
+
+            gCopyRect = NSMakeRect(NSMinX(d) + 16, NSMinY(d) + 12, 64, 24);
+            NSBezierPath *copyBg = [NSBezierPath bezierPathWithRoundedRect:gCopyRect xRadius:6 yRadius:6];
+            [themeColor(C_CONFIRM) set];
+            [copyBg fill];
+            [self drawText:@"Copy" in:gCopyRect color:[NSColor blackColor] size:12 align:NSTextAlignmentCenter];
+
+            gDismissRect = NSMakeRect(NSMaxX(d) - 30, NSMaxY(d) - 30, 20, 20);
+            [self drawGlyph:@"✕" at:NSMakePoint(NSMidX(gDismissRect), NSMidY(gDismissRect)) color:themeColor(C_MUTED)];
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 - (void)drawCancelChip:(NSRect)r {
     [themeColor(C_CANCEL) set];  // subtle gray circle
     [[NSBezierPath bezierPathWithOvalInRect:r] fill];
@@ -425,17 +620,11 @@ static void hud_fire(int action) {
     [self drawCheckAt:NSMakePoint(NSMidX(r), NSMidY(r)) size:r.size.width * 0.21 width:2.5 color:[NSColor blackColor]];
 }
 
-// Thick rounded "equalizer" bars: n bars of width M_WAVE_BAR_W centered between
-// the chips with a uniform gap (barX), each rising from the idle 5×6 nub to
-// M_WAVE_MAX_H with the live level (barHeight). Fully rounded ends (cap = w/2).
-- (void)drawWaveBetween:(CGFloat)left right:(CGFloat)right mid:(CGFloat)mid {
+// Rounded "equalizer" bars shared by both layouts: n bars of width barW laid
+// out with a uniform gap in [l, r] (barX), each rising from its idle nub to
+// maxH with the live level (barHeight). Fully rounded ends (cap = w/2).
+- (void)drawBarsFrom:(CGFloat)l to:(CGFloat)r mid:(CGFloat)mid barW:(CGFloat)barW minH:(CGFloat)minH maxH:(CGFloat)maxH {
     const int n = hud_bar_count();
-    const CGFloat innerPad = shriflow_theme_metric(M_WAVE_INNER_PAD);
-    const CGFloat barW = shriflow_theme_metric(M_WAVE_BAR_W);
-    const CGFloat minH = shriflow_theme_metric(M_WAVE_MIN_H);
-    const CGFloat maxH = shriflow_theme_metric(M_WAVE_MAX_H);
-    const CGFloat l = left + innerPad;
-    const CGFloat r = right - innerPad;
     if (r - l <= 0) return;
     const CGFloat cap = barW / 2;
     [themeColor(C_WAVE) set];
@@ -445,6 +634,17 @@ static void hud_fire(int action) {
         NSRect bar = NSMakeRect(x, mid - h / 2, barW, h);
         [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:cap yRadius:cap] fill];
     }
+}
+
+// Bottom pill's thick wave between the chips (metrics 8-10, 13).
+- (void)drawWaveBetween:(CGFloat)left right:(CGFloat)right mid:(CGFloat)mid {
+    const CGFloat innerPad = shriflow_theme_metric(M_WAVE_INNER_PAD);
+    [self drawBarsFrom:left + innerPad
+                    to:right - innerPad
+                   mid:mid
+                  barW:shriflow_theme_metric(M_WAVE_BAR_W)
+                  minH:shriflow_theme_metric(M_WAVE_MIN_H)
+                  maxH:shriflow_theme_metric(M_WAVE_MAX_H)];
 }
 
 - (void)drawSpinnerAt:(NSPoint)c radius:(CGFloat)r {
@@ -493,6 +693,8 @@ static void hud_fire(int action) {
 }
 @end
 
+static void hud_position(void); // observer block below re-anchors on screen changes
+
 static void hud_ensure_panel(void) {
     if (gHudPanel != nil) return;
     double pw = shriflow_theme_metric(M_CARD_W);
@@ -514,6 +716,24 @@ static void hud_ensure_panel(void) {
                                    NSWindowCollectionBehaviorIgnoresCycle;
     gHudView = [[ShriflowHudView alloc] initWithFrame:frame];
     gHudPanel.contentView = gHudView;
+
+    // Re-anchor on display connect/disconnect or resolution changes (never
+    // cache screen geometry). Debounced — the notification can fire several
+    // times in quick succession during one change.
+    static int gScreenGen = 0;
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        (void)note;
+        const int gen = ++gScreenGen;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            if (gen != gScreenGen || gHudState == HUD_HIDDEN) return;
+            hud_position();
+            [gHudView setNeedsDisplay:YES];
+        });
+    }];
 }
 
 // Compute the frontmost app window's center in Cocoa (bottom-left) coords.
@@ -557,6 +777,58 @@ static void hud_position(void) {
         cx = NSMidX(m);
         cy = NSMidY(m);
     }
+
+    // The notch lives on the BUILT-IN display (never NSScreen.main — that
+    // tracks key-window focus). Gather its housing facts under the 12.0
+    // availability gate; zeros on macOS 11 / non-notch Macs mean "no notch"
+    // and everything below resolves to the bottom pill.
+    long builtinIdx = -1;
+    double safeTop = 0, auxL = 0, auxR = 0;
+    NSScreen *builtin = nil;
+    for (NSUInteger i = 0; i < n; i++) {
+        NSNumber *num = screens[i].deviceDescription[@"NSScreenNumber"];
+        if (num && CGDisplayIsBuiltin((CGDirectDisplayID)num.unsignedIntValue)) {
+            builtinIdx = (long)i;
+            builtin = screens[i];
+            break;
+        }
+    }
+    if (builtin != nil) {
+        if (@available(macOS 12.0, *)) {
+            safeTop = builtin.safeAreaInsets.top;
+            auxL = builtin.auxiliaryTopLeftArea.size.width;
+            auxR = builtin.auxiliaryTopRightArea.size.width;
+        }
+    }
+
+    // All layout math + the placement decision live in tested Zig.
+    double layout[16];
+    int hasNotch = 0;
+    if (builtin != nil) {
+        NSRect bf = builtin.frame;
+        hasNotch = shriflow_panel_notch_layout(bf.origin.x, bf.origin.y, bf.size.width, bf.size.height,
+                                               safeTop, auxL, auxR,
+                                               shriflow_theme_metric(M_NOTCH_WING_W),
+                                               shriflow_theme_metric(M_NOTCH_CARD_H), layout);
+    }
+    int target = shriflow_panel_pick_screen(buf, n, cx, cy);
+    gHudMode = shriflow_panel_resolve_mode(gPlacement, hasNotch && (long)target == builtinIdx, hasNotch);
+
+    if (gHudMode == 1) {
+        // Notch overlay: flush with the housing, no shadow (a halo around the
+        // "notch" breaks the illusion), above the menu-bar backing window.
+        gNotchShape = NSMakeRect(layout[4], layout[5], layout[6], layout[7]);
+        gNotchWing = NSMakeRect(layout[8], layout[9], layout[10], layout[11]);
+        gNotchDropdown = NSMakeRect(layout[12], layout[13], layout[14], layout[15]);
+        gHudPanel.hasShadow = NO;
+        gHudPanel.level = NSMainMenuWindowLevel + 3;
+        [gHudPanel setFrame:NSMakeRect(layout[0], layout[1], layout[2], layout[3]) display:YES];
+        return;
+    }
+
+    // Bottom pill (field-tested path, unchanged math).
+    gHudPanel.hasShadow = YES;
+    gHudPanel.level = NSStatusWindowLevel;
     double panelW = shriflow_theme_metric(M_CARD_W);
     double panelH = shriflow_theme_metric(M_PILL_H) + 12 + shriflow_theme_metric(M_CARD_H);
     double ox = 0, oy = 0;
@@ -583,6 +855,15 @@ static void hud_tick(NSTimer *t) {
 void shriflow_hud_set_action_cb(void (*cb)(void *, int), void *ctx) {
     gActionCb = cb;
     gActionCtx = ctx;
+}
+
+// Settings → Behavior placement preference. Re-resolves live if showing.
+void shriflow_hud_set_placement(int placement) {
+    gPlacement = placement;
+    if (gHudPanel != nil && gHudState != HUD_HIDDEN) {
+        hud_position();
+        [gHudView setNeedsDisplay:YES];
+    }
 }
 
 void shriflow_hud_set_level(float rms) {

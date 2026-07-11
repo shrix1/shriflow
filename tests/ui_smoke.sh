@@ -22,10 +22,11 @@ click() { native automate widget-click main-canvas "$1" >/dev/null; sleep 0.4; }
 echo "==> build (automation)"
 zig build -Dautomation=true
 
-echo "==> launch"
-./zig-out/bin/shriflow >/tmp/shriflow-smoke.log 2>&1 &
+echo "==> launch (hermetic HOME — never touches your real settings/history)"
+SMOKE_HOME="$(mktemp -d)"
+HOME="$SMOKE_HOME" ./zig-out/bin/shriflow >/tmp/shriflow-smoke.log 2>&1 &
 APP_PID=$!
-trap 'kill "$APP_PID" 2>/dev/null || true' EXIT
+trap 'kill "$APP_PID" 2>/dev/null || true; rm -rf "$SMOKE_HOME"' EXIT
 native automate wait
 
 echo "==> onboarding surface (boot route)"
@@ -60,8 +61,10 @@ native automate assert 'On-device model' 'Quality' 'Balanced' 'Light' \
 
 echo "==> Behavior + Keybinds sections"
 refresh; click "$(id_of button 'Behavior')"
-# Realtime was removed by request — the app is batch-only now.
-native automate assert 'Launch at login' 'Save history' 'Clear history'
+# Realtime was removed by request — the app is batch-only now. The recording
+# indicator placement (Auto|Notch|Bottom) lives here too.
+native automate assert 'Launch at login' 'Save history' 'Clear history' \
+  'Recording indicator' 'role=button name="Auto"' 'role=button name="Notch"' 'role=button name="Bottom"'
 native automate assert --absent 'Realtime dictation'
 refresh; click "$(id_of button 'Keybinds')"
 native automate assert 'Dictation key' 'Fn / Globe' 'Option Shift V' 'name="Record"'

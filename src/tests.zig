@@ -215,6 +215,47 @@ test "the save-key button is disabled until the draft has text" {
     try testing.expect(model.key_states[ui.providerIndex(.groq)].saved);
 }
 
+test "a recorded dictation renders a history row and updates stats" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .main;
+    model.settings.onboarding_done = true;
+
+    // Feed one JSONL line through the REAL load path (mirror → ring → stats),
+    // exactly what boot()/recordHistory drive.
+    main.buildHistory(&model, "{\"ts_ms\":1752240000000,\"duration_ms\":4200,\"words\":12,\"engine\":\"groq\",\"outcome\":\"injected\",\"app_bundle_id\":\"com.apple.TextEdit\",\"text\":\"ship the notch overlay today\",\"raw_text\":\"\",\"spans\":[]}\n");
+    try testing.expect(model.hasHistory());
+    try testing.expectEqual(@as(u64, 12), model.stats.total_words);
+
+    const rows = model.historyRows(arena);
+    try testing.expect(rows.len >= 2); // a day-group header + the entry
+    try testing.expect(rows[0].is_header);
+
+    // And the main window actually shows it — no more empty state.
+    const tree = try buildTree(arena, &model);
+    try testing.expect(anyText(tree.root, "ship the notch overlay today"));
+    try testing.expect(!anyText(tree.root, "No dictations yet"));
+}
+
+test "the recording-indicator toggle changes hud placement" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .settings;
+    model.settings_section = .behavior;
+    try testing.expectEqual(contracts.HudPlacement.auto, model.settings.hud_placement);
+
+    const tree = try buildTree(arena, &model);
+    const notch = try expectByText(tree.root, .toggle_button, "Notch");
+    dispatch(&model, tree.msgFor(notch.id, .toggle).?);
+    try testing.expectEqual(contracts.HudPlacement.notch, model.settings.hud_placement);
+}
+
 test "a behavior switch dispatches its toggle" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

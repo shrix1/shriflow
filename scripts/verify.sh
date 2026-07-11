@@ -32,7 +32,11 @@ check native validate app.zon
 if [[ "${1:-}" != "--no-gui" ]]; then
   step "automation smoke"
   if zig build -Dautomation=true >/dev/null 2>&1; then
-    ./zig-out/bin/shriflow >/dev/null 2>&1 &
+    # Hermetic HOME: the app now persists settings/history under
+    # ~/Library/Application Support/Shriflow — a smoke must neither read nor
+    # clobber the user's real data (and must always boot onto onboarding).
+    smoke_home="$(mktemp -d)"
+    HOME="$smoke_home" ./zig-out/bin/shriflow >/dev/null 2>&1 &
     app_pid=$!
     sleep 4  # let the app boot + write its first automation snapshot
     native automate wait >/dev/null 2>&1 || true
@@ -50,6 +54,7 @@ if [[ "${1:-}" != "--no-gui" ]]; then
     fi
     kill "$app_pid" >/dev/null 2>&1
     wait "$app_pid" 2>/dev/null
+    rm -rf "$smoke_home"
   else
     printf '   \033[31mFAIL\033[0m: automation build\n'; fail=1
   fi

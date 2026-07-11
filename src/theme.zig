@@ -62,6 +62,24 @@ pub const wave_min_h: f32 = 6; // idle nub height
 pub const wave_max_h: f32 = 28; // full-level height
 pub const wave_inner_pad: f32 = 7; // gap between a chip and the wave block
 
+// --- Notch HUD (camera-housing overlay) ------------------------------------
+// Pure-black wings extending the physical notch left/right; a small equalizer
+// ripples in the LEFT wing while recording; the fallback card / error message
+// expands as a dropdown BELOW the notch (Dynamic-Island style). Pure black
+// (opaque #000) is the point: the physical cutout is black, so exact-match
+// pixels read as one seamless housing. Corner radii follow the de-facto
+// standard from boring.notch / DynamicNotchKit (top square, bottom rounded).
+pub const hud_notch_bg = Rgba.hex(0x000000); // MUST stay opaque true black
+pub const notch_wing_w: f32 = 44; // black extension either side of the notch
+pub const notch_bottom_radius: f32 = 14; // closed-shape bottom corners (top = 0)
+pub const notch_bar_count: usize = 5; // small equalizer in the left wing
+pub const notch_bar_w: f32 = 3;
+pub const notch_bar_min_h: f32 = 4; // idle nub
+pub const notch_bar_max_h: f32 = 16; // full-level
+pub const notch_wave_inner_pad: f32 = 8; // wing edge → first/last bar
+pub const notch_card_h: f32 = 132; // dropdown extension below the notch
+pub const notch_card_radius: f32 = 18; // open-shape bottom corners
+
 test "hex decode" {
     const std = @import("std");
     const c = Rgba.hex(0xFAF9F6);

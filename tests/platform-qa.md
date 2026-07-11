@@ -22,7 +22,7 @@ visuals and focus-steal are manual-only.
 | Focus classify (editable/secure/settable roles), terminal typing preference | `focus.zig` | 4 |
 | Inject guard (secure/no-target/editable), method precedence, paste-last replay, remember | `inject.zig` | 6 |
 | Perm mappings (AV status, IOHID access), Settings deep-link URLs | `permissions.zig` | 3 |
-| HUD placement math: pickScreen (containment + nearest + empty), bottom-center origin (multi-display), card stacking; **wave math** (waveGain monotonic/clamped/silence→0, barHeight endpoints, barX fit/uniform-gap/symmetry) | `panel.zig` | 8 |
+| HUD placement math: pickScreen (containment + nearest + empty), bottom-center origin (multi-display), card stacking; **notch geometry** (hasNotch aux-guards, notchRect standard formula, notchLayout top-flush/centered/two coordinate spaces, resolveMode full auto/notch/bottom matrix); **wave math** (waveGain monotonic/clamped/silence→0, barHeight endpoints, barX fit/uniform-gap/symmetry) | `panel.zig` | 13 |
 | Bridge: FIFO roundtrip, partial-drain order, overflow drops oldest audio_level (never hotkey), audio can't displace a critical ring, **concurrent post/drain accounting**, hudVisible | `module.zig` | 7 |
 | CGEventMask bit packing | `mac.zig` | 1 |
 | Harness covers every PlatformCmd variant (comptime) | `harness.zig` | 1 |
@@ -92,14 +92,44 @@ drained Bridge events.
       including non-text types).
 - [ ] `paste_last` re-injects the previous transcript.
 
-### HUD (Path B — redesigned pill; focus-steal is the #1 risk)
-The recording pill was redesigned (Change 3): a larger **dark 210×48 pill** with
-a **subtle gray ✕ circle** on the left (32 pt), a **row of ~10 thick rounded
-"equalizer" bars** rippling with the mic level in the center, and a **solid white
-✓ circle** on the right (32 pt). It is invisible to `native automate`, so verify
-by eye. Levels come from the live `audio_level` (RMS @ ~30 Hz).
+### HUD (Path B — notch overlay + bottom pill; focus-steal is the #1 risk)
+The HUD now has TWO layouts behind one HudState contract, chosen per show by
+**Settings → Behavior → Recording indicator** (Auto | Notch | Bottom):
+- **Notch overlay** (Auto on a notched built-in, or forced Notch): pure-black
+  wings extending the physical camera housing, a small 5-bar equalizer in the
+  LEFT wing, spinner/✓ there too; the fallback card / error message expands as
+  a black dropdown BELOW the notch. No chips — Esc cancels, release confirms.
+- **Bottom pill** (Bottom, or Auto with the frontmost window on a non-notch
+  screen): the dark 210×48 capsule with a **subtle gray ✕ circle** (32 pt),
+  **~10 thick rounded "equalizer" bars**, and a **solid white ✓ circle**.
+Both are invisible to `native automate`, so verify by eye. Levels come from
+the live `audio_level` (RMS @ ~30 Hz).
 
-**Look**
+**Notch overlay — look (placement=Auto or Notch, on the MacBook display)**
+- [ ] While recording, the shape reads as ONE seamless black slab with the
+      housing: true #000 (no gray mismatch), NO shadow halo, square top
+      corners flush with the screen edge, ~14 pt bottom corners.
+- [ ] A small 5-bar equalizer ripples with speech in the LEFT wing (travelling
+      bump, eases down on pause); the right wing stays empty.
+- [ ] Release → a small spinner in the wing → text pastes → brief ✓ → the
+      overlay collapses/hides (~600 ms).
+- [ ] No editable target → a black dropdown expands below the notch (one
+      merged shape, ~18 pt bottom corners): hint + transcript + **Copy**
+      (`.copy_pressed`) + ✕ (`.card_dismissed` — the panel actually closes).
+- [ ] Error → dropdown with red ⚠ + white message, auto-hides ~2.5 s.
+- [ ] Clicks anywhere on the closed black shape pass through to the app below;
+      typing in Chrome keeps working while it shows (never key/main, level 27).
+- [ ] Menu-bar extras/status items are never blocked (the panel is only
+      notch + 44 pt wings wide).
+- [ ] Placement matrix: Auto + frontmost on the built-in → notch; Auto +
+      frontmost on an external display → bottom pill on THAT screen; Notch +
+      frontmost external → overlay stays on the built-in and the paste still
+      lands in the external app; Bottom → always the pill.
+- [ ] Changing the Behavior toggle mid-recording re-anchors the HUD live.
+- [ ] Overlay visible over a fullscreen Space; unplugging the display
+      mid-recording falls back (debounced re-anchor) without a crash.
+
+**Bottom pill (placement=Bottom; full regression sweep of the original HUD)**
 - [ ] Pill is a clean **capsule** — a 210×48 rounded rectangle with true
       semicircular ends and flat top/bottom, **never a stretched oval / "rugby
       ball"** (regression: passing the 999 sentinel to both x/y radii made AppKit
@@ -126,7 +156,8 @@ by eye. Levels come from the live `audio_level` (RMS @ ~30 Hz).
       passes through to the app below — hit-testing only claims the two chips.
 
 **Placement / focus (unchanged Path-B guarantees)**
-- [ ] Pill appears **bottom-center of the screen owning the frontmost window**;
+- [ ] With placement=Bottom (or Auto + a non-notch frontmost screen) the pill
+      appears **bottom-center of the screen owning the frontmost window**;
       correct on a second display and after moving the frontmost window across
       displays.
 - [ ] Pill is visible **over a full-screen app** (Space).
@@ -158,3 +189,10 @@ by eye. Levels come from the live `audio_level` (RMS @ ~30 Hz).
   device's native format and add a fallback ASBD if seen in the field.
 - **Clipboard restore race**: a user copy within the 300 ms restore window can
   be clobbered by the restore; acceptable for v1, revisit if reported.
+- **Packaging (notch overlay)**: the emitted Info.plist must NOT set
+  `NSPrefersDisplaySafeAreaCompatibilityMode` (absence is correct) — that key
+  shrinks the screen away from the notch, the opposite of what the overlay
+  needs. Dev `zig build run` has no plist → fine.
+- **Keychain + ad-hoc signing**: each rebuild changes the code signature, so
+  macOS may re-prompt for access to the saved API-key items until dev builds
+  are signed with a stable identity (same churn as the TCC grants above).

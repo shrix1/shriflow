@@ -57,6 +57,7 @@ const Dto = struct {
     launch_at_login: bool,
     history_enabled: bool,
     onboarding_done: bool,
+    hud_placement: []const u8,
 };
 
 fn bindingDto(b: Binding) BindingDto {
@@ -81,6 +82,7 @@ pub fn serialize(alloc: std.mem.Allocator, s: *const Settings) ![]u8 {
         .launch_at_login = s.launch_at_login,
         .history_enabled = s.history_enabled,
         .onboarding_done = s.onboarding_done,
+        .hud_placement = @tagName(s.hud_placement),
     };
     return std.json.Stringify.valueAlloc(alloc, dto, .{ .whitespace = .indent_2 });
 }
@@ -170,6 +172,7 @@ pub fn deserialize(alloc: std.mem.Allocator, bytes: []const u8) Settings {
     def.launch_at_login = boolField(o, "launch_at_login", def.launch_at_login);
     def.history_enabled = boolField(o, "history_enabled", def.history_enabled);
     def.onboarding_done = boolField(o, "onboarding_done", def.onboarding_done);
+    def.hud_placement = enumField(contracts.HudPlacement, o, "hud_placement", def.hud_placement);
     return def;
 }
 
@@ -202,6 +205,7 @@ test "roundtrip preserves every field" {
     s.dictation_binding = .{ .kind = .chord, .key_code = 49, .opt = true };
     s.language = contracts.Buf(8).init("en");
     s.onboarding_done = true;
+    s.hud_placement = .bottom;
 
     const bytes = try serialize(a, &s);
     defer a.free(bytes);
@@ -216,6 +220,13 @@ test "roundtrip preserves every field" {
     try std.testing.expect(back.dictation_binding.opt);
     try std.testing.expectEqualStrings("en", back.language.slice());
     try std.testing.expect(back.onboarding_done);
+    try std.testing.expectEqual(contracts.HudPlacement.bottom, back.hud_placement);
+}
+
+test "a settings file predating hud_placement defaults to auto" {
+    const a = std.testing.allocator;
+    const old = deserialize(a, "{\"cloud_engine\":\"openai\"}");
+    try std.testing.expectEqual(contracts.HudPlacement.auto, old.hud_placement);
 }
 
 test "corrupt or partial json degrades to defaults" {

@@ -25,6 +25,7 @@ pub const inject = @import("inject.zig");
 pub const mic = @import("mic.zig");
 pub const permissions = @import("permissions.zig");
 pub const panel = @import("panel.zig");
+pub const keychain = @import("keychain.zig");
 /// Dev-only debug harness (exercises every PlatformCmd); see harness.zig.
 pub const harness = @import("harness.zig");
 
@@ -212,6 +213,7 @@ pub const Platform = struct {
             .inject => |a| self.bridge.post(.{ .inject_done = self.injector.inject(a.text, a.method) }),
             .set_dictation_binding => |b| self.tap.setDictation(b),
             .set_paste_last_binding => |b| self.tap.setPasteLast(b),
+            .set_hud_placement => |p| self.hud.setPlacement(p),
             .capture_next_binding => self.tap.captureNext(),
             .hud => |state| {
                 self.hud.apply(state);

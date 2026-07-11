@@ -209,6 +209,103 @@ pub fn hasEntries(entries: []const HistEntry) bool {
     return false;
 }
 
+// ------------------------------------------- owned history (real dictations)
+
+/// One recorded dictation the Model actually OWNS (fixed bufs, no borrowed
+/// slices — transcript text is copied in at record/load time). Rendering
+/// derives the day-group and clock labels from `ts_ms` each frame, so "Today"
+/// honestly becomes "Yesterday" after midnight.
+pub const HistEntryOwned = struct {
+    id: u32 = 0,
+    ts_ms: i64 = 0,
+    text: contracts.Buf(1024) = .{},
+    app: contracts.Buf(128) = .{},
+    engine: EngineId = .groq,
+    words: u32 = 0,
+};
+
+// libc localtime — the only correct way to get the user's wall-clock day/time
+// (DST + timezone). macOS struct tm layout.
+const CTm = extern struct {
+    tm_sec: c_int,
+    tm_min: c_int,
+    tm_hour: c_int,
+    tm_mday: c_int,
+    tm_mon: c_int,
+    tm_year: c_int,
+    tm_wday: c_int,
+    tm_yday: c_int,
+    tm_isdst: c_int,
+    tm_gmtoff: c_long,
+    tm_zone: ?[*:0]const u8,
+};
+extern "c" fn localtime_r(timep: *const c_long, result: *CTm) ?*CTm;
+
+fn localTm(ts_ms: i64) CTm {
+    var secs: c_long = @intCast(@divFloor(ts_ms, 1000));
+    var tm: CTm = std.mem.zeroes(CTm);
+    _ = localtime_r(&secs, &tm);
+    return tm;
+}
+
+/// Local-calendar day ordinal for a wall-clock timestamp: shift the UTC epoch
+/// seconds by the zone offset localtime reports FOR THAT INSTANT (DST-correct),
+/// then count whole days.
+pub fn localDayOrdinal(ts_ms: i64, gmtoff_s: i64) i64 {
+    return @divFloor(@divFloor(ts_ms, 1000) + gmtoff_s, std.time.s_per_day);
+}
+
+/// Pure label-selection seam (unit-tested independent of the machine TZ):
+/// 0 days back → Today, 1 → Yesterday, else the date label.
+pub fn dayLabelKind(entry_day: i64, today: i64) enum { today, yesterday, date } {
+    const back = today - entry_day;
+    if (back <= 0) return .today; // future-stamped entries group as Today
+    if (back == 1) return .yesterday;
+    return .date;
+}
+
+const month_abbrev = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+
+/// Day-group header for an entry, relative to `now_ms` ("Today" / "Yesterday"
+/// / "Jul 11"). Arena-allocated where dynamic.
+pub fn historyGroupLabel(arena: std.mem.Allocator, ts_ms: i64, now_ms: i64) []const u8 {
+    const etm = localTm(ts_ms);
+    const ntm = localTm(now_ms);
+    const eday = localDayOrdinal(ts_ms, @intCast(etm.tm_gmtoff));
+    const nday = localDayOrdinal(now_ms, @intCast(ntm.tm_gmtoff));
+    return switch (dayLabelKind(eday, nday)) {
+        .today => "Today",
+        .yesterday => "Yesterday",
+        .date => std.fmt.allocPrint(arena, "{s} {d}", .{
+            month_abbrev[@intCast(@mod(etm.tm_mon, 12))],
+            @as(u32, @intCast(@max(etm.tm_mday, 1))),
+        }) catch "Earlier",
+    };
+}
+
+/// 12-hour wall-clock label ("9:46 PM") for an entry timestamp.
+pub fn clockLabel(arena: std.mem.Allocator, ts_ms: i64) []const u8 {
+    const tm = localTm(ts_ms);
+    const h24: u32 = @intCast(@mod(tm.tm_hour, 24));
+    const h12: u32 = if (h24 % 12 == 0) 12 else h24 % 12;
+    const suffix = if (h24 < 12) "AM" else "PM";
+    return std.fmt.allocPrint(arena, "{d}:{d:0>2} {s}", .{ h12, @as(u32, @intCast(@mod(tm.tm_min, 60))), suffix }) catch "";
+}
+
+/// Bridge an owned entry into the borrowed view shape buildHistoryRows eats.
+/// The text/app slices point into the owned entry — valid for the frame.
+pub fn ownedToView(e: *const HistEntryOwned, arena: std.mem.Allocator, now_ms: i64) HistEntry {
+    return .{
+        .id = e.id,
+        .group = historyGroupLabel(arena, e.ts_ms, now_ms),
+        .time = clockLabel(arena, e.ts_ms),
+        .text = e.text.slice(),
+        .app = e.app.slice(),
+        .words = e.words,
+        .engine = e.engine,
+    };
+}
+
 // ---------------------------------------------------- derived view rows
 
 pub const SectionTab = struct { id: SettingsSection, name: []const u8, selected: bool };
@@ -238,6 +335,25 @@ pub const ModelOption = struct { id: []const u8, name: []const u8, selected: boo
 pub fn modelOptions(catalog: []const ModelInfo, current: []const u8, arena: std.mem.Allocator) []const ModelOption {
     const out = arena.alloc(ModelOption, catalog.len) catch return &.{};
     for (catalog, 0..) |m, i| out[i] = .{ .id = m.id, .name = m.name, .selected = std.mem.eql(u8, m.id, current) };
+    return out;
+}
+
+/// Settings → Behavior "Recording indicator" toggle-group: where the HUD
+/// shows while dictating (auto-detect the notch, force it, or bottom pill).
+pub const HudPlacementOption = struct { id: contracts.HudPlacement, name: []const u8, selected: bool };
+
+pub fn hudPlacementName(p: contracts.HudPlacement) []const u8 {
+    return switch (p) {
+        .auto => "Auto",
+        .notch => "Notch",
+        .bottom => "Bottom",
+    };
+}
+
+pub fn hudPlacementOptions(current: contracts.HudPlacement, arena: std.mem.Allocator) []const HudPlacementOption {
+    const all = [_]contracts.HudPlacement{ .auto, .notch, .bottom };
+    const out = arena.alloc(HudPlacementOption, all.len) catch return &.{};
+    for (all, 0..) |p, i| out[i] = .{ .id = p, .name = hudPlacementName(p), .selected = p == current };
     return out;
 }
 
@@ -478,6 +594,52 @@ test "deleted entries drop out and can empty a group" {
         if (r.is_header) try std.testing.expectEqualStrings("July 6", r.group);
     }
     try std.testing.expect(hasEntries(&entries));
+}
+
+test "day label kind: today / yesterday / date (pure, TZ-independent)" {
+    try std.testing.expectEqual(.today, dayLabelKind(20_000, 20_000));
+    try std.testing.expectEqual(.yesterday, dayLabelKind(19_999, 20_000));
+    try std.testing.expectEqual(.date, dayLabelKind(19_998, 20_000));
+    try std.testing.expectEqual(.today, dayLabelKind(20_001, 20_000)); // future-stamped
+}
+
+test "local day ordinal shifts by the zone offset" {
+    // 1000 s before midnight UTC: still the previous day at UTC, already the
+    // next day at +2000 s of offset.
+    const ts_ms: i64 = (86_400 - 1000) * 1000;
+    try std.testing.expectEqual(@as(i64, 0), localDayOrdinal(ts_ms, 0));
+    try std.testing.expectEqual(@as(i64, 1), localDayOrdinal(ts_ms, 2000));
+    try std.testing.expectEqual(@as(i64, 0), localDayOrdinal(0, 0));
+}
+
+test "ownedToView bridges an owned entry into a renderable row" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const now_ms: i64 = 1_752_240_000_000; // some 2025 wall-clock instant
+    var e = HistEntryOwned{ .id = 7, .ts_ms = now_ms, .words = 4, .engine = .groq };
+    e.text.set("ship the notch hud");
+    e.app.set("com.apple.TextEdit");
+
+    const view = ownedToView(&e, a, now_ms);
+    try std.testing.expectEqualStrings("Today", view.group); // same instant → Today
+    try std.testing.expectEqualStrings("ship the notch hud", view.text);
+    try std.testing.expect(view.time.len >= 6); // "H:MM AM"
+    const rows = buildHistoryRows(&.{view}, a);
+    try std.testing.expectEqual(@as(usize, 2), rows.len); // header + entry
+    try std.testing.expect(rows[0].is_header);
+}
+
+test "hud placement options mark the current choice" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const opts = hudPlacementOptions(.notch, arena_state.allocator());
+    try std.testing.expectEqual(@as(usize, 3), opts.len);
+    try std.testing.expectEqualStrings("Auto", opts[0].name);
+    try std.testing.expect(!opts[0].selected);
+    try std.testing.expect(opts[1].selected); // Notch
+    try std.testing.expectEqualStrings("Bottom", opts[2].name);
 }
 
 test "provider rows mask saved keys and mark the edited one" {

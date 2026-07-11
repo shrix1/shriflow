@@ -27,14 +27,14 @@
 //!   drains the ring. P1 proves (a); BOTH paths ship, selected at runtime.
 //! - Tray: `App.Options.status_item` / `.status_item_fn` +
 //!   `.on_command = fn (name: []const u8) ?Msg` (source `.tray`).
-//! - Secondary windows: `Options.windows_fn` + `.window_view` (max 4 declared;
-//!   presence = visibility; user close dispatches `on_close` Msg). The HUD is
-//!   the declared window `hud_window_label` (pill + fallback card in ONE
-//!   canvas, model picks which states render). Non-activating behavior is
-//!   P1's Path A (munge the SDK window via panel_shim) or Path B (real
-//!   NSPanel drawn by shim) — session/UI code talks only to PlatformCmd.hud.
-//! - Waveform: a bar `<chart>`/`ui.chart` bound to `Model` levels — charts
-//!   repaint on data change; no custom drawing.
+//! - HUD: P1 chose Path B — a real non-activating NSPanel created and drawn by
+//!   the Obj-C shim (panel_shim.m), geometry/theme fed from panel.zig. It is
+//!   NOT an SDK-declared window; session/UI code talks only to PlatformCmd.hud
+//!   (states), and placement (notch overlay vs bottom pill, per the
+//!   Settings.hud_placement preference) is resolved entirely inside the
+//!   platform layer per show.
+//! - Waveform: drawn by the shim from live RMS levels (shriflow_hud_set_level);
+//!   the wave/bar math lives tested in panel.zig.
 //! - Clock: `native_sdk.nowMs()` (wall) / `native_sdk.monotonicMs()`
 //!   (durations). Model holds a `native_sdk.Clock` seam for tests. Never
 //!   subtract wall timestamps for durations.
@@ -56,8 +56,6 @@ pub const format_skip_max_words: usize = 3;
 pub const poll_interval_ms: u32 = 15; // Bridge fallback drain cadence
 pub const max_utterance_ms: u32 = 5 * 60 * 1000;
 pub const keychain_service = "com.shriflow.app";
-pub const hud_window_label = "hud";
-pub const hud_canvas_label = "hud-canvas";
 pub const main_canvas_label = "main-canvas";
 pub const app_dir_name = "Shriflow"; // ~/Library/Application Support/Shriflow
 
@@ -342,6 +340,7 @@ pub const PlatformCmd = union(enum) {
     inject: struct { text: []const u8, method: ?InjectMethod = null },
     set_dictation_binding: Binding,
     set_paste_last_binding: Binding,
+    set_hud_placement: HudPlacement, // Settings → Behavior; resolved per show
     capture_next_binding, // settings recorder: next chord → .binding_captured
     hud: HudState,
     check_permissions, // replies with three .permission events
@@ -428,7 +427,15 @@ pub const Settings = struct {
     launch_at_login: bool = false,
     history_enabled: bool = true,
     onboarding_done: bool = false,
+    hud_placement: HudPlacement = .auto,
 };
+
+/// Where the recording HUD lives. `.auto` = the notch overlay when dictating
+/// into a screen with a real camera housing, else the bottom pill; `.notch`
+/// forces the overlay onto the notched built-in whenever one exists; `.bottom`
+/// always uses the bottom pill. Placement never leaks into HudState — the
+/// platform layer resolves it per show.
+pub const HudPlacement = enum { auto, notch, bottom };
 
 // ------------------------------------------------------------------ history
 
