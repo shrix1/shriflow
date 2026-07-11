@@ -391,6 +391,25 @@ pub fn soundStop(t: contracts.SoundTheme) ?contracts.SoundId {
     };
 }
 
+/// Human one-liner for an engine failure — what the HUD error dropdown shows.
+/// Raw provider payloads (JSON error bodies) must never reach the user; the
+/// typed EngineErrorKind + engine name carry everything a person needs.
+pub fn humanEngineError(e: contracts.EngineError, buf: []u8) []const u8 {
+    const name = engineName(e.engine);
+    return switch (e.kind) {
+        .auth => std.fmt.bufPrint(buf, "Invalid {s} API key — update it in Settings", .{name}) catch "Invalid API key — update it in Settings",
+        .rate_limited => std.fmt.bufPrint(buf, "{s} rate limit reached — try again shortly", .{name}) catch "Rate limit reached — try again shortly",
+        .network => "No connection — check your internet and try again",
+        .server => std.fmt.bufPrint(buf, "{s} is having trouble — try again", .{name}) catch "The provider is having trouble — try again",
+        .bad_request => std.fmt.bufPrint(buf, "{s} couldn't process that audio — try again", .{name}) catch "Couldn't process that audio — try again",
+        .decode => std.fmt.bufPrint(buf, "Unexpected reply from {s} — try again", .{name}) catch "Unexpected reply — try again",
+        .model_missing => "Local model not downloaded — get it in Settings",
+        .unsupported => std.fmt.bufPrint(buf, "{s} can't do that — pick another provider", .{name}) catch "Not supported — pick another provider",
+        .cancelled => "Cancelled",
+        .internal => "Something went wrong — try again",
+    };
+}
+
 pub fn soundThemeOptions(current: contracts.SoundTheme, arena: std.mem.Allocator) []const SoundThemeOption {
     const all = [_]contracts.SoundTheme{ .off, .pop, .tink, .glass };
     const out = arena.alloc(SoundThemeOption, all.len) catch return &.{};
@@ -670,6 +689,24 @@ test "ownedToView bridges an owned entry into a renderable row" {
     const rows = buildHistoryRows(&.{view}, a);
     try std.testing.expectEqual(@as(usize, 2), rows.len); // header + entry
     try std.testing.expect(rows[0].is_header);
+}
+
+test "engine errors read as human sentences, never raw payloads" {
+    var buf: [160]u8 = undefined;
+    const auth = humanEngineError(.{ .kind = .auth, .engine = .groq, .http_status = 401, .detail = contracts.Buf(160).init("{\"error\":{\"message\":\"Invalid API Key\"}}") }, &buf);
+    try std.testing.expectEqualStrings("Invalid Groq API key — update it in Settings", auth);
+    try std.testing.expect(std.mem.indexOf(u8, auth, "{") == null); // no JSON leaks
+
+    try std.testing.expectEqualStrings(
+        "No connection — check your internet and try again",
+        humanEngineError(.{ .kind = .network, .engine = .openai }, &buf),
+    );
+    try std.testing.expectEqualStrings(
+        "Local model not downloaded — get it in Settings",
+        humanEngineError(.{ .kind = .model_missing, .engine = .whispercpp }, &buf),
+    );
+    const rate = humanEngineError(.{ .kind = .rate_limited, .engine = .vercel_gateway }, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, rate, "rate limit") != null);
 }
 
 test "hud placement options mark the current choice" {

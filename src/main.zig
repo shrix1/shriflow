@@ -116,6 +116,7 @@ pub const Msg = union(enum) {
     close_settings,
     open_onboarding,
     select_section: ui.SettingsSection,
+    goto_formatter_key, // "Add key" → the key editor, preselected for the formatter provider
 
     // --- transcription: mode + pickers ---
     set_mode_cloud,
@@ -435,6 +436,15 @@ pub const Model = struct {
     // -------- behavior: dictation sound feedback --------
     pub fn soundThemeOptions(m: *const Model, arena: std.mem.Allocator) []const ui.SoundThemeOption {
         return ui.soundThemeOptions(m.settings.dictation_sound, arena);
+    }
+
+    // -------- formatting: key guidance --------
+    /// Formatting is ON but its provider has no saved API key — dictations
+    /// paste exactly as spoken. Drives the "add your AI key" guidance on the
+    /// main window and in Settings → Formatting.
+    pub fn formatterKeyMissing(m: *const Model) bool {
+        if (!m.settings.formatter_enabled) return false;
+        return !m.key_states[ui.providerIndex(m.settings.formatter_engine)].saved;
     }
 
     // -------- helpers used by update --------
@@ -1115,7 +1125,11 @@ fn onSttErr(model: *Model, e: contracts.EngineError) void {
         kickoffTranscribe(model);
         return;
     }
-    failSession(model, e.detail.slice());
+    // The HUD shows a human sentence; the raw provider payload (often a JSON
+    // error body) goes to the log only.
+    std.log.warn("stt {t} error from {t} (http {d}): {s}", .{ e.kind, e.engine, e.http_status, e.detail.slice() });
+    var msg_buf: [160]u8 = undefined;
+    failSession(model, ui.humanEngineError(e, &msg_buf));
 }
 
 fn kickoffFormat(model: *Model) void {
@@ -1201,6 +1215,16 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         .open_onboarding => model.route = .onboarding,
         .select_section => |s| {
             model.settings_section = s;
+            model.open_picker = .none;
+        },
+        // Jump straight to the API-keys editor, preselected for the CURRENT
+        // formatter provider (the keys block renders in the Transcription tab
+        // in BOTH modes — never flip the user's stt_mode to reach it).
+        .goto_formatter_key => {
+            model.route = .settings;
+            model.settings_section = .transcription;
+            model.key_edit = model.settings.formatter_engine;
+            model.key_draft.clear();
             model.open_picker = .none;
         },
 

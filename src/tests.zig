@@ -291,6 +291,41 @@ test "the recording-indicator toggle changes hud placement" {
     try testing.expectEqual(contracts.HudPlacement.notch, model.settings.hud_placement);
 }
 
+test "a missing formatter key shows the add-AI-key guidance and Add key jumps to the editor" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .main;
+
+    // Fresh install: formatting is ON but its provider has no key → guidance.
+    try testing.expect(model.formatterKeyMissing());
+    var tree = try buildTree(arena, &model);
+    try testing.expect(anyText(tree.root, "Dictations paste as spoken — add an AI key to auto-fix grammar and punctuation."));
+
+    // "Add key" jumps to the key editor, preselected for the formatter
+    // provider — WITHOUT flipping the transcription mode.
+    model.settings.stt_mode = .local;
+    const add = try expectByText(tree.root, .button, "Add key");
+    dispatch(&model, tree.msgForPointer(add.id, .up).?);
+    try testing.expectEqual(ui.Route.settings, model.route);
+    try testing.expectEqual(ui.SettingsSection.transcription, model.settings_section);
+    try testing.expectEqual(model.settings.formatter_engine, model.key_edit);
+    try testing.expect(model.isLocal()); // mode untouched
+
+    // The keys block renders in LOCAL mode too (cleanup still needs a key).
+    tree = try buildTree(arena, &model);
+    try testing.expect(anyText(tree.root, "API keys"));
+
+    // Saving the formatter provider's key clears the guidance everywhere.
+    model.key_states[ui.providerIndex(model.settings.formatter_engine)] = .{ .saved = true };
+    try testing.expect(!model.formatterKeyMissing());
+    model.route = .main;
+    tree = try buildTree(arena, &model);
+    try testing.expect(!anyText(tree.root, "Dictations paste as spoken — add an AI key to auto-fix grammar and punctuation."));
+}
+
 test "the dictation-sound toggle picks a theme (and Off silences it)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
