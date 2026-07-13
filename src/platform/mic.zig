@@ -20,6 +20,7 @@ extern fn shriflow_mic_teardown() void;
 extern fn shriflow_mic_device_count() c_int;
 extern fn shriflow_mic_set_device(uid: [*]const u8, len: usize) c_int;
 extern fn shriflow_mic_device_at(idx: c_int, uid: [*]u8, uid_cap: usize, name: [*]u8, name_cap: usize) c_int;
+extern fn shriflow_mic_reconcile_device() c_int;
 
 /// One selectable audio input, as CoreAudio reports it. `uid` is what gets
 /// persisted — device IDs are reassigned across reboots and re-plugs, UIDs are not.
@@ -57,6 +58,16 @@ pub fn listDevices(out: *[max_input_devices]InputDevice) usize {
 pub fn setDevice(uid: []const u8) void {
     if (@import("builtin").is_test) return;
     _ = shriflow_mic_set_device(uid.ptr, uid.len);
+}
+
+/// Pick up a mic that was plugged in (or a system-default change) since the unit was
+/// built. Call from the loop thread while IDLE — it can rebuild the audio unit, and
+/// that must never land on the key-down path (a HAL re-open is ~16 ms of a 50 ms
+/// record-start budget). A no-op — one atomic load — unless CoreAudio told us the
+/// device world actually changed.
+pub fn reconcileDevice() void {
+    if (@import("builtin").is_test) return;
+    _ = shriflow_mic_reconcile_device();
 }
 
 /// Samples per RMS level update (16000 / 30 ≈ 533).
@@ -164,7 +175,13 @@ pub const Mic = struct {
         if (self.running.swap(true, .acq_rel)) return;
         self.meter = .{};
         self.staged = 0;
-        _ = shriflow_mic_start(onFrames, self);
+        if (shriflow_mic_start(onFrames, self) != 0) {
+            // Never fail silently: without this the HUD shows "recording", the start
+            // blip plays, and not one sample is captured — the dictation just ends
+            // with nothing and no explanation.
+            self.running.store(false, .release);
+            self.poster.post(.{ .mic_error = contracts.Buf(160).init("Microphone unavailable — check the input device in Settings") });
+        }
     }
 
     pub fn stop(self: *Mic) void {

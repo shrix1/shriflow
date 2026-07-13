@@ -988,10 +988,38 @@ static void coreaudio_load(void) {
 // IDs are reassigned across reboots and re-plugs, UIDs are stable.
 static char gPreferredUID[128];
 
-// The device the LIVE unit is bound to, so start can notice the world moved.
+// The device the LIVE unit is bound to, so we can notice the world moved.
 static AudioDeviceID gConfiguredDevice = kAudioObjectUnknown;
 
-void shriflow_mic_teardown(void); // used by mic_start's device re-resolve, below
+// Set by CoreAudio when the device list or the default input changes. The rebuild
+// is deliberately NOT done here (a listener runs on CoreAudio's own thread, and
+// AudioUnit calls are not thread-safe) and NOT on key-down (a HAL re-open costs
+// ~16 ms against a 50 ms budget that AudioOutputUnitStart already eats 37 ms of).
+// The loop thread reconciles while idle instead — see shriflow_mic_reconcile_device.
+static _Atomic int gDevicesDirty;
+
+void shriflow_mic_teardown(void);
+
+static OSStatus devices_changed_cb(AudioObjectID obj, UInt32 n,
+                                   const AudioObjectPropertyAddress *addrs, void *ctx) {
+    (void)obj; (void)n; (void)addrs; (void)ctx;
+    atomic_store_explicit(&gDevicesDirty, 1, memory_order_release);
+    return noErr;
+}
+
+static void watch_devices(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        coreaudio_load();
+        if (!pAOAddListener) return;
+        AudioObjectPropertyAddress list = {kAudioHardwarePropertyDevices,
+                                           kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        AudioObjectPropertyAddress def = {kAudioHardwarePropertyDefaultInputDevice,
+                                          kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+        pAOAddListener(kAudioObjectSystemObject, &list, devices_changed_cb, NULL);
+        pAOAddListener(kAudioObjectSystemObject, &def, devices_changed_cb, NULL);
+    });
+}
 
 #ifndef kAudioObjectPropertyElementMain
 #define kAudioObjectPropertyElementMain 0
@@ -1201,7 +1229,15 @@ static int mic_configure(void) {
         gMicUnit = NULL;
         return -3;
     }
-    gConfiguredDevice = dev;
+    // Read BACK what the unit actually bound to, rather than trusting what we asked
+    // for: when `dev` was kAudioObjectUnknown we never set CurrentDevice at all and
+    // AUHAL quietly kept the system default, so caching "unknown" would make
+    // reconcile rebuild on every check.
+    gConfiguredDevice = kAudioObjectUnknown;
+    UInt32 cur_sz = sizeof(gConfiguredDevice);
+    AudioUnitGetProperty(gMicUnit, kAudioOutputUnitProperty_CurrentDevice,
+                         kAudioUnitScope_Global, 0, &gConfiguredDevice, &cur_sz);
+    watch_devices(); // start noticing device changes now that a unit exists
     return 0;
 }
 
@@ -1211,12 +1247,10 @@ int shriflow_mic_prewarm(void) {
     return mic_configure();
 }
 
+// Key-down. Deliberately does NO device resolution and NO rebuild: the unit is
+// already pre-warmed, and AudioOutputUnitStart alone spends ~37 ms of the 50 ms
+// budget. Device changes are picked up by reconcile below, off this path.
 int shriflow_mic_start(void (*cb)(void *, const float *, size_t, uint64_t), void *ctx) {
-    // Re-resolve the device on every start. The unit is bound once and lives for
-    // the whole process, so without this a mic plugged in AFTER launch never got
-    // used — the picker would show it as selected while capture stayed on the
-    // device that happened to be present at boot. One cheap property read.
-    if (gMicUnit && preferred_input_device() != gConfiguredDevice) shriflow_mic_teardown();
     if (!gMicUnit) {
         int rc = mic_configure();
         if (rc != 0) return rc;
@@ -1247,10 +1281,11 @@ void shriflow_mic_stop(void) {
 
 void shriflow_mic_teardown(void) {
     shriflow_mic_stop();
-    if (gMicDrain) {
-        dispatch_source_cancel(gMicDrain);
-        gMicDrain = nil;
-    }
+    // The drain source is intentionally LEFT ALIVE. dispatch_source_cancel does not
+    // wait for a handler already running, so tearing it down and recreating it (as a
+    // device rebuild does) could leave two mic_drain bodies racing on the shared ring
+    // and on Mic.staged — which overruns staging[]. It only ever drains an empty ring
+    // while stopped, and it never touches gMicUnit.
     if (gMicUnit) {
         AudioUnitUninitialize(gMicUnit);
         AudioComponentInstanceDispose(gMicUnit);
@@ -1266,6 +1301,19 @@ void shriflow_mic_teardown(void) {
 //
 // Callers do this from the settings interaction, never on key-down, so the
 // rebuild cost stays off the record-start budget. Recording must be idle.
+// Rebuild the unit if the audio world moved under us (mic plugged in/out, system
+// default changed). Called from the loop thread while the session is IDLE, so the
+// HAL re-open never lands on the record-start budget. Cheap no-op otherwise: one
+// relaxed atomic load. Returns 0 when nothing was done or the rebuild succeeded.
+int shriflow_mic_reconcile_device(void) {
+    if (!atomic_load_explicit(&gDevicesDirty, memory_order_acquire)) return 0;
+    atomic_store_explicit(&gDevicesDirty, 0, memory_order_release);
+    if (!gMicUnit) return 0; // nothing to rebuild; the next configure resolves fresh
+    if (preferred_input_device() == gConfiguredDevice) return 0; // moved, but not for us
+    shriflow_mic_teardown();
+    return mic_configure();
+}
+
 int shriflow_mic_set_device(const char *uid, size_t len) {
     if (len >= sizeof(gPreferredUID)) return -1;
     char next[sizeof(gPreferredUID)];

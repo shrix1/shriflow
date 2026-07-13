@@ -971,6 +971,10 @@ fn boot(model: *Model, fx: *Effects) void {
 /// the repeating `poll_tick` arm.
 fn drive(model: *Model, fx: *Effects) void {
     reconcileTray(model, fx); // cheap no-op unless the setting and the menu bar disagree
+    // Pick up a mic plugged in (or a default-input change) since the unit was built.
+    // Here, on the idle loop thread — NOT on key-down, where rebuilding the audio unit
+    // would eat a third of the record-start budget. One atomic load when nothing moved.
+    if (!sessionActive(model)) session.platform.mic.reconcileDevice();
     var pbuf: [64]contracts.PlatformEvent = undefined;
     while (true) {
         const n = g_platform.drain(&pbuf);
