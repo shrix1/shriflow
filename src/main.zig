@@ -141,6 +141,7 @@ pub const Msg = union(enum) {
 
     // --- behavior ---
     toggle_launch_login,
+    toggle_hide_menu_bar_icon,
     toggle_history,
     toggle_offline_fallback,
     set_hud_placement: contracts.HudPlacement,
@@ -247,6 +248,9 @@ pub const Model = struct {
         "key_states",    "key_edit",         "key_draft",   "dl_state",
         "dl_pct",        "confirm_delete",   "perms",       "playground",
         "session_state", "clock",            "boot_ticks",
+        // Read by update()/applyDownload, never rendered directly (the view uses
+        // the per-row `active` flag and the selectedLocalMissing banner instead).
+         "selectedLocalInstalled",
     };
 
     // -------- routing predicates --------
@@ -344,8 +348,13 @@ pub const Model = struct {
     /// — so we can warn "download it to use Local".
     pub fn selectedLocalMissing(m: *const Model) bool {
         if (m.settings.stt_mode != .local) return false;
-        if (localIndex(m.settings.local_model.slice())) |i| return m.dl_state[i] != .installed;
-        return false;
+        return !m.selectedLocalInstalled();
+    }
+    /// Is the selected on-device model actually on disk? Mode-independent — a
+    /// local model can be staged while Cloud is the active mode.
+    pub fn selectedLocalInstalled(m: *const Model) bool {
+        const i = localIndex(m.settings.local_model.slice()) orelse return false;
+        return m.dl_state[i] == .installed;
     }
 
     // -------- formatting --------
@@ -396,6 +405,9 @@ pub const Model = struct {
     // -------- behavior toggles (bound as `checked=`) --------
     pub fn launchAtLogin(m: *const Model) bool {
         return m.settings.launch_at_login;
+    }
+    pub fn hideMenuBarIcon(m: *const Model) bool {
+        return m.settings.hide_menu_bar_icon;
     }
     pub fn historyEnabled(m: *const Model) bool {
         return m.settings.history_enabled;
@@ -603,7 +615,7 @@ fn uninstallModel(i: usize) bool {
 /// Fold one download event into the local-model manager rows. A failed or
 /// cancelled download reverts to the honest not-installed state (the `.part`
 /// file stays for a later resume) — never a stuck spinner or a fake "installed".
-fn applyDownload(model: *Model, de: contracts.DownloadEvent) void {
+fn applyDownload(model: *Model, fx: *Effects, de: contracts.DownloadEvent) void {
     const i = localIndex(de.model.slice()) orelse return;
     if (de.err != null) {
         model.dl_state[i] = .available;
@@ -612,6 +624,17 @@ fn applyDownload(model: *Model, de: contracts.DownloadEvent) void {
     }
     model.dl_pct[i] = @as(f32, @floatFromInt(de.pct)) / 100.0;
     model.dl_state[i] = if (de.done) .installed else .downloading;
+
+    // Heal a dead selection: if the model we're pointed at still isn't on disk,
+    // the one that just finished becomes the selection. Downloading a model is
+    // an unambiguous "I want to use this", and leaving the pointer on an absent
+    // model would keep Local mode broken (and the warning banner up) even though
+    // a usable model is now installed. A VALID selection is never overridden.
+    // Mode-independent on purpose: you can stage a local model while on Cloud.
+    if (de.done and !model.selectedLocalInstalled()) {
+        model.settings.local_model = contracts.Buf(64).init(ui.local_models[i].id);
+        persistSettings(model, fx);
+    }
 }
 
 fn firstCloudModel(engine: EngineId) contracts.Buf(64) {
@@ -905,6 +928,7 @@ fn boot(model: *Model, fx: *Effects) void {
 /// Drain both event sources on the loop thread and process each. Called from
 /// the repeating `poll_tick` arm.
 fn drive(model: *Model, fx: *Effects) void {
+    reconcileTray(model, fx); // cheap no-op unless the setting and the menu bar disagree
     var pbuf: [64]contracts.PlatformEvent = undefined;
     while (true) {
         const n = g_platform.drain(&pbuf);
@@ -1136,12 +1160,11 @@ fn kickoffTranscribe(model: *Model) void {
 // ------------------------------------------------------- engine results
 
 fn handleEngine(model: *Model, fx: *Effects, item: session.Stamped) void {
-    _ = fx;
     // Model downloads are session-independent (stamped seq 0), so handle them
     // ABOVE the stale-seq guard — otherwise a dictation bumping g_session.seq
     // would make the guard drop the download's progress/terminal events.
     if (item.ev == .download) {
-        applyDownload(model, item.ev.download);
+        applyDownload(model, fx, item.ev.download);
         return;
     }
     // Drop a stale worker's result (from a cancelled or older utterance): its
@@ -1328,7 +1351,14 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.open_picker = .none;
             persistSettings(model, fx);
         },
+        // Only an INSTALLED model can be selected. Selecting one you haven't
+        // downloaded used to be allowed, and it silently poisoned dictation: the
+        // engine got asked for a model that isn't on disk and the session died
+        // with a confusing error. There is no meaningful "selected but absent"
+        // state — the row's Download button is the only way forward.
         .pick_local_model => |id| {
+            const i = localIndex(id) orelse return;
+            if (model.dl_state[i] != .installed) return; // not downloaded → not selectable
             model.settings.local_model = contracts.Buf(64).init(id);
             model.confirm_delete = null; // picking a row disarms any pending confirm
             persistSettings(model, fx);
@@ -1366,6 +1396,11 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         // ---- behavior ----
         .toggle_launch_login => {
             model.settings.launch_at_login = !model.settings.launch_at_login;
+            persistSettings(model, fx);
+        },
+        // The next tick's reconcileTray puts this on screen (or takes it off).
+        .toggle_hide_menu_bar_icon => {
+            model.settings.hide_menu_bar_icon = !model.settings.hide_menu_bar_icon;
             persistSettings(model, fx);
         },
         .toggle_history => {
@@ -1491,7 +1526,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         .platform => |ev| handlePlatform(model, fx, ev),
         // P2b download progress feeds the local model manager rows (fast-path
         // delivery; the poll drain routes through handleEngine's hoisted arm).
-        .download => |ev| applyDownload(model, ev),
+        .download => |ev| applyDownload(model, fx, ev),
         // Persistence save terminals: nothing to fold back into the model
         // (the model already changed before the write). `.rejected` = a save
         // raced the previous same-key write → mark dirty so drive() re-issues
@@ -1553,6 +1588,55 @@ fn trayIconPath() []const u8 {
     return p;
 }
 
+// The menu-bar extra, defined once so the initial install and every later
+// re-show build the SAME item. Icon-only: an empty title keeps the classic
+// square well and leaves just the equalizer glyph up there. (AppKit only falls
+// back to the app-name initial when there is no image EITHER — the icon
+// resolves, so nothing textual is drawn.)
+const tray_title = "";
+const tray_tooltip = "Shriflow";
+const tray_items = [_]native_sdk.platform.TrayMenuItem{
+    .{ .id = 1, .label = "Start dictation", .command = "dictation.start" },
+    .{ .id = 2, .label = "Copy last transcript", .command = "transcript.copy_last" },
+    .{ .separator = true },
+    .{ .id = 3, .label = "Settings…", .command = "app.settings" },
+    .{ .id = 4, .label = "Show Shriflow", .command = "app.show" },
+    .{ .separator = true },
+    .{ .id = 5, .label = "Quit Shriflow", .command = "app.quit" },
+};
+
+/// What the menu bar currently shows. The SDK installs the status item itself on
+/// its install frame, so we start from "visible" and only ever act on a mismatch.
+var g_tray_hidden: bool = false;
+
+/// Drive the menu-bar extra to match `settings.hide_menu_bar_icon`. macOS has no
+/// "dim" state for an NSStatusItem — it is removed and re-created — so this
+/// reconciles rather than toggles.
+///
+/// Called every tick, which is what makes the PERSISTED setting stick: on a cold
+/// start the SDK always installs the item, and the first tick after boot loads
+/// the settings takes it back off. Idempotent, and a no-op in the common case.
+///
+/// Runs on the loop thread, which is the AppKit main thread NSStatusBar demands.
+/// Hiding does not strand the user: the dictation hotkey still works, and the
+/// window comes back by relaunching Shriflow.
+fn reconcileTray(model: *const Model, fx: *Effects) void {
+    const want_hidden = model.settings.hide_menu_bar_icon;
+    if (want_hidden == g_tray_hidden) return;
+    const services = fx.services orelse return; // no platform services → try again next tick
+    if (want_hidden) {
+        services.removeTray() catch return;
+    } else {
+        services.createTray(.{
+            .title = tray_title,
+            .icon_path = trayIconPath(),
+            .tooltip = tray_tooltip,
+            .items = &tray_items,
+        }) catch return;
+    }
+    g_tray_hidden = want_hidden; // only on success — a failure retries next tick
+}
+
 pub fn main(init: std.process.Init) !void {
     std.log.info("shriflow shim v{d}, session module ready", .{session.platform.shimVersion()});
 
@@ -1565,18 +1649,10 @@ pub fn main(init: std.process.Init) !void {
         .init_fx = boot,
         .on_command = onCommand,
         .status_item = .{
-            .title = "SF", // fallback if the template icon fails to resolve
+            .title = tray_title,
             .icon_path = trayIconPath(), // 5-bar equalizer glyph (template; bundle-aware path)
-            .tooltip = "Shriflow",
-            .items = &.{
-                .{ .id = 1, .label = "Start dictation", .command = "dictation.start" },
-                .{ .id = 2, .label = "Copy last transcript", .command = "transcript.copy_last" },
-                .{ .separator = true },
-                .{ .id = 3, .label = "Settings…", .command = "app.settings" },
-                .{ .id = 4, .label = "Show Shriflow", .command = "app.show" },
-                .{ .separator = true },
-                .{ .id = 5, .label = "Quit Shriflow", .command = "app.quit" },
-            },
+            .tooltip = tray_tooltip,
+            .items = &tray_items,
         },
         .markup = .{ .source = app_markup, .watch_path = "src/app.native", .io = init.io },
     });

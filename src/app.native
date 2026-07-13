@@ -33,15 +33,25 @@
                     <text foreground="text_muted" padding="8">{r.group}</text>
                   </if>
                   <else>
-                    <row background="surface" radius="md" padding="12" cross="center" gap="12" border-color="border">
-                      <column grow="1" gap="2">
-                        <text>{r.text}</text>
-                        <text foreground="text_muted">{r.meta}</text>
+                    <!-- A real <card>: `background`/`border-color` on a bare <row> paint
+                         nothing, so transcripts used to run together with no visible
+                         bounds. The card component draws the surface AND the border. -->
+                    <card size="sm">
+                      <column gap="6">
+                        <!-- The transcript is a FULL-WIDTH child, not a grow="1" column
+                             sharing a row: wrapped text only measures its true height when
+                             the layout hands it a finite width, and a grow column measures
+                             unbounded — which sized the card to one line and spilled the
+                             rest past its border. -->
+                        <text wrap="true">{r.text}</text>
+                        <row cross="center" gap="12">
+                          <text grow="1" foreground="text_muted">{r.meta}</text>
+                          <text foreground="text_muted">{r.time}</text>
+                          <button variant="ghost" size="sm" icon="copy" label="Copy transcript" on-press="copy_entry:{r.id}" />
+                          <button variant="ghost" size="sm" icon="trash" label="Delete transcript" on-press="delete_entry:{r.id}" />
+                        </row>
                       </column>
-                      <text foreground="text_muted">{r.time}</text>
-                      <button variant="ghost" size="sm" icon="copy" label="Copy transcript" on-press="copy_entry:{r.id}" />
-                      <button variant="ghost" size="sm" icon="trash" label="Delete transcript" on-press="delete_entry:{r.id}" />
-                    </row>
+                    </card>
                   </else>
                 </for>
               </column>
@@ -146,11 +156,14 @@
                       <text grow="1" foreground="text_muted">Download {selectedLocalName} below to use Local transcription.</text>
                     </row>
                   </if>
-                  <text foreground="text_muted">On-device model — tap one to use it</text>
+                  <text foreground="text_muted">On-device model — download one, then tap it to use it</text>
                   <for each="localDlRows" key="id" as="d">
                     <column background="surface" radius="md" padding="12" gap="8" border-color="border" on-press="pick_local_model:{d.id}">
                       <row cross="center" gap="12">
-                        <if test="{d.selected}">
+                        <!-- `active` (selected AND installed), never bare `selected`:
+                             a fresh install points at a model nobody has downloaded,
+                             and checking that row would claim a choice that cannot run. -->
+                        <if test="{d.active}">
                           <icon name="check-circle" foreground="accent" width="20" height="20" />
                         </if>
                         <else>
@@ -158,9 +171,16 @@
                         </else>
                         <column grow="1" gap="2">
                           <row cross="center" gap="8">
-                            <text>{d.name}</text>
-                            <if test="{d.selected}">
-                              <text size="sm" foreground="accent">· Selected</text>
+                            <!-- A model you have not downloaded is not selectable, and
+                                 reads as unavailable rather than as a live choice. -->
+                            <if test="{d.installed}">
+                              <text>{d.name}</text>
+                            </if>
+                            <else>
+                              <text foreground="text_muted">{d.name}</text>
+                            </else>
+                            <if test="{d.active}">
+                              <badge variant="primary" size="sm">Selected</badge>
                             </if>
                           </row>
                           <text foreground="text_muted">{d.size} · {d.id}</text>
@@ -240,7 +260,7 @@
                   <text>Clean up transcripts</text>
                   <text foreground="text_muted">A fast LLM fixes grammar, punctuation, and fillers.</text>
                 </column>
-                <switch checked="{formatterEnabled}" on-change="toggle_formatter_enabled" label="Formatting enabled" />
+                <switch checked="{formatterEnabled}" on-toggle="toggle_formatter_enabled" label="Formatting enabled" />
               </row>
               <if test="{formatterEnabled}">
                 <column gap="8">
@@ -317,21 +337,28 @@
                   <text>Launch at login</text>
                   <text foreground="text_muted">Start Shriflow when you log in.</text>
                 </column>
-                <switch checked="{launchAtLogin}" on-change="toggle_launch_login" label="Launch at login" />
+                <switch checked="{launchAtLogin}" on-toggle="toggle_launch_login" label="Launch at login" />
+              </row>
+              <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
+                <column grow="1" gap="2">
+                  <text>Hide menu bar icon</text>
+                  <text foreground="text_muted">Keep Shriflow out of the menu bar. Your dictation hotkey still works.</text>
+                </column>
+                <switch checked="{hideMenuBarIcon}" on-toggle="toggle_hide_menu_bar_icon" label="Hide menu bar icon" />
               </row>
               <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
                 <column grow="1" gap="2">
                   <text>Offline fallback</text>
                   <text foreground="text_muted">Retry locally when a cloud request fails.</text>
                 </column>
-                <switch checked="{offlineFallback}" on-change="toggle_offline_fallback" label="Offline fallback" />
+                <switch checked="{offlineFallback}" on-toggle="toggle_offline_fallback" label="Offline fallback" />
               </row>
               <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
                 <column grow="1" gap="2">
                   <text>Save history</text>
                   <text foreground="text_muted">Keep dictations on this Mac. 100% local.</text>
                 </column>
-                <switch checked="{historyEnabled}" on-change="toggle_history" label="Save history" />
+                <switch checked="{historyEnabled}" on-toggle="toggle_history" label="Save history" />
               </row>
               <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
                 <column grow="1" gap="2">

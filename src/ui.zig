@@ -309,11 +309,14 @@ pub fn clockLabel(arena: std.mem.Allocator, ts_ms: i64) []const u8 {
     return std.fmt.allocPrint(arena, "{d}:{d:0>2} {s}", .{ h12, @as(u32, @intCast(@mod(tm.tm_min, 60))), suffix }) catch "";
 }
 
-/// One-line preview of a transcript for a history row. Formatted dictations
-/// can be MULTI-LINE (lists, code blocks) — rendered raw they overflow the
-/// fixed-height row and overlap their neighbors. Collapse every whitespace
-/// run (including newlines) to a single space and cap the length on a UTF-8
-/// boundary with an ellipsis. Copy still serves the full text.
+/// Flatten a transcript for a history row. Formatted dictations can be
+/// MULTI-LINE (lists, code blocks) — rendered raw they overflow the row and
+/// overlap their neighbors — so every whitespace run (including newlines)
+/// collapses to a single space and the row wraps the result.
+///
+/// `max_bytes` caps the length, cutting on a UTF-8 boundary and appending an
+/// ellipsis. Callers that want the transcript in FULL pass its own length,
+/// which can never truncate.
 pub fn previewText(arena: std.mem.Allocator, full: []const u8, max_bytes: usize) []const u8 {
     var out = arena.alloc(u8, @min(full.len, max_bytes) + "…".len) catch return full;
     var n: usize = 0;
@@ -364,7 +367,11 @@ pub fn ownedToView(e: *const HistEntryOwned, arena: std.mem.Allocator, now_ms: i
         .id = e.id,
         .group = historyGroupLabel(arena, e.ts_ms, now_ms),
         .time = clockLabel(arena, e.ts_ms),
-        .text = previewText(arena, e.text.slice(), 140),
+        // No cap: the row shows the WHOLE transcript, wrapped over as many lines
+        // as it needs. Whitespace runs still collapse so a multi-line formatted
+        // dictation (lists, code) reads as one flowing paragraph instead of
+        // blowing the row apart.
+        .text = previewText(arena, e.text.slice(), e.text.slice().len),
         .app = e.app.slice(),
         .words = e.words,
         .engine = e.engine,
@@ -565,8 +572,13 @@ pub const LocalDlRow = struct {
     available: bool,
     pct: f32,
     pct_label: []const u8,
-    /// This model is the one Local mode will use.
+    /// settings.local_model points at this row.
     selected: bool,
+    /// Selected AND on disk — i.e. the model Local mode will ACTUALLY use.
+    /// Only this drives the checkmark and the "Selected" badge: a fresh install
+    /// points at a model nobody has downloaded yet, and badging that row
+    /// "Selected" claims a live choice that would fail the moment you dictate.
+    active: bool,
     /// Selection glyph for the row (filled check when selected, else a ring).
     icon: []const u8,
     /// This row's uninstall confirm is armed — show "Delete {size}?" instead of
@@ -593,6 +605,7 @@ pub fn localDlRows(states: [local_models.len]DlState, pcts: [local_models.len]f3
             .pct = pct,
             .pct_label = std.fmt.allocPrint(arena, "{d}%", .{@as(u32, @intFromFloat(@round(pct * 100.0)))}) catch "",
             .selected = is_sel,
+            .active = is_sel and states[i] == .installed,
             .icon = if (is_sel) "check-circle" else "circle-dot",
             .confirming = confirm == i,
         };

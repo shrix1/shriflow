@@ -462,6 +462,7 @@ pub const Settings = struct {
 
     language: Buf(8) = .{},
     launch_at_login: bool = false,
+    hide_menu_bar_icon: bool = false,
     history_enabled: bool = true,
     onboarding_done: bool = false,
     hud_placement: HudPlacement = .auto,

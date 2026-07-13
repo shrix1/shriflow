@@ -135,6 +135,61 @@ test "a fresh install has no installed models and Download starts honestly" {
     try testing.expectEqual(@as(f32, 0), model.dl_pct[0]);
 }
 
+test "a model you have not downloaded cannot be selected" {
+    var model = main.initialModel();
+    model.settings.stt_mode = .local;
+    model.settings.local_model = contracts.Buf(64).init("small-q5_1"); // Balanced, absent
+
+    // Parakeet is on disk; Quality is not. Tapping Quality must NOT point the
+    // engine at a model that isn't there — that is what produced the bogus
+    // "Transcription engine unavailable" at dictation time.
+    model.dl_state[3] = .installed; // Parakeet
+    dispatch(&model, .{ .pick_local_model = "large-v3-turbo-q5_0" });
+    try testing.expectEqualStrings("small-q5_1", model.settings.local_model.slice());
+
+    // The installed one selects fine.
+    dispatch(&model, .{ .pick_local_model = "parakeet-tdt-0.6b-v2-int8" });
+    try testing.expectEqualStrings("parakeet-tdt-0.6b-v2-int8", model.settings.local_model.slice());
+    try testing.expect(model.selectedLocalInstalled());
+    try testing.expect(!model.selectedLocalMissing());
+}
+
+test "finishing a download heals a selection pointed at an absent model" {
+    var model = main.initialModel();
+    model.settings.stt_mode = .local;
+    // Fresh install: pointed at Balanced, which nobody has downloaded.
+    try testing.expect(model.selectedLocalMissing());
+
+    var fx: native_sdk.UiApp(Model, Msg).Effects = undefined;
+    main.update(&model, .{ .download = .{
+        .model = contracts.Buf(64).init("base.en-q5_1"), // Light finishes
+        .pct = 100,
+        .done = true,
+    } }, &fx);
+
+    // The model you just downloaded is the one you meant to use.
+    try testing.expectEqualStrings("base.en-q5_1", model.settings.local_model.slice());
+    try testing.expect(!model.selectedLocalMissing());
+}
+
+test "a valid selection is never overridden by another download" {
+    var model = main.initialModel();
+    model.settings.stt_mode = .local;
+    model.dl_state[2] = .installed; // Light, on disk
+    model.settings.local_model = contracts.Buf(64).init("base.en-q5_1");
+    try testing.expect(model.selectedLocalInstalled());
+
+    var fx: native_sdk.UiApp(Model, Msg).Effects = undefined;
+    main.update(&model, .{ .download = .{
+        .model = contracts.Buf(64).init("large-v3-turbo-q5_0"), // Quality finishes
+        .pct = 100,
+        .done = true,
+    } }, &fx);
+
+    // Still Light — downloading a second model must not hijack a working choice.
+    try testing.expectEqualStrings("base.en-q5_1", model.settings.local_model.slice());
+}
+
 test "uninstalling a model takes two presses, and Cancel backs out of the first" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -255,8 +310,16 @@ test "transcription mode switches to local and lists the on-device models with a
     try testing.expect(anyText(tree.root, "Whisper · Balanced"));
     try testing.expect(anyText(tree.root, "Whisper · Light"));
     try testing.expect(anyText(tree.root, "Parakeet · Fast"));
-    // …and marks exactly one — the default (Balanced) — as selected.
-    try testing.expect(anyText(tree.root, "· Selected"));
+    // …and on a fresh install NOTHING reads as selected, because nothing is
+    // downloaded. Badging the default model "Selected" would claim a choice that
+    // dies the moment you dictate.
+    try testing.expect(findByText(tree.root, .badge, "Selected") == null);
+
+    // Once a model is really on disk, it becomes the live selection.
+    model.dl_state[0] = .installed;
+    model.settings.local_model = contracts.Buf(64).init("large-v3-turbo-q5_0");
+    tree = try buildTree(arena, &model);
+    _ = try expectByText(tree.root, .badge, "Selected");
 }
 
 test "opening the provider dropdown and picking an option updates settings" {
@@ -432,6 +495,29 @@ test "the dictation-sound toggle picks a theme (and Off silences it)" {
     try testing.expect(ui.soundStop(.off) == null);
 }
 
+test "hiding the menu bar icon is a real, persisted setting" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .settings;
+    model.settings_section = .behavior;
+    try testing.expect(!model.hideMenuBarIcon()); // shown by default
+
+    const tree = try buildTree(arena, &model);
+    const sw = try expectByLabel(tree.root, .switch_control, "Hide menu bar icon");
+    dispatch(&model, tree.msgForPointer(sw.id, .up).?); // the REAL click path, not a synthetic .change
+    try testing.expect(model.hideMenuBarIcon());
+
+    // It must survive a round-trip through settings.json, or the icon comes back
+    // on the next launch and the toggle is a lie.
+    const store = main.session.settings_store;
+    const json = try store.serialize(arena, &model.settings);
+    const back = store.deserialize(arena, json);
+    try testing.expect(back.hide_menu_bar_icon);
+}
+
 test "a behavior switch dispatches its toggle" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -444,7 +530,7 @@ test "a behavior switch dispatches its toggle" {
 
     const tree = try buildTree(arena, &model);
     const sw = try expectByLabel(tree.root, .switch_control, "Save history");
-    dispatch(&model, tree.msgFor(sw.id, .change).?);
+    dispatch(&model, tree.msgForPointer(sw.id, .up).?); // the REAL click path, not a synthetic .change
     try testing.expect(!model.historyEnabled());
 }
 
