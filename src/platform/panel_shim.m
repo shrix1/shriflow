@@ -988,6 +988,11 @@ static void coreaudio_load(void) {
 // IDs are reassigned across reboots and re-plugs, UIDs are stable.
 static char gPreferredUID[128];
 
+// The device the LIVE unit is bound to, so start can notice the world moved.
+static AudioDeviceID gConfiguredDevice = kAudioObjectUnknown;
+
+void shriflow_mic_teardown(void); // used by mic_start's device re-resolve, below
+
 #ifndef kAudioObjectPropertyElementMain
 #define kAudioObjectPropertyElementMain 0
 #endif
@@ -1057,11 +1062,15 @@ static int input_devices(AudioDeviceID *ids, int cap) {
                                        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     UInt32 sz = 0;
     if (pAOGetSize(kAudioObjectSystemObject, &addr, 0, NULL, &sz) != noErr || sz == 0) return 0;
-    UInt32 total = sz / (UInt32)sizeof(AudioDeviceID);
     AudioDeviceID *all = (AudioDeviceID *)malloc(sz);
     if (!all) return 0;
     int n = 0;
     if (pAOGetData(kAudioObjectSystemObject, &addr, 0, NULL, &sz, all) == noErr) {
+        // Recompute from the POST-call size: GetData overwrites `sz` with the bytes
+        // it actually wrote and leaves the tail untouched. Trusting the pre-call
+        // count (e.g. a device unplugged between the two calls) walks uninitialized
+        // heap and can conjure a phantom device.
+        const UInt32 total = sz / (UInt32)sizeof(AudioDeviceID);
         for (UInt32 i = 0; i < total && n < cap; i++) {
             if (device_input_channels(all[i]) > 0) ids[n++] = all[i];
         }
@@ -1105,7 +1114,10 @@ int shriflow_mic_device_at(int idx, char *uid, size_t uid_cap, char *name, size_
     int n = input_devices(ids, 64);
     if (idx < 0 || idx >= n) return -1;
     if (device_string(ids[idx], kAudioDevicePropertyDeviceUID, uid, uid_cap) != 0) return -2;
-    if (device_string(ids[idx], kAudioObjectPropertyName, name, name_cap) != 0) return -3;
+    if (device_string(ids[idx], kAudioObjectPropertyName, name, name_cap) != 0) {
+        // A name we cannot read is no reason to hide a perfectly usable device.
+        strlcpy(name, "Microphone", name_cap);
+    }
     return 0;
 }
 
@@ -1180,7 +1192,16 @@ static int mic_configure(void) {
     AURenderCallbackStruct cb = {mic_render_cb, NULL};
     AudioUnitSetProperty(gMicUnit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, &cb, sizeof(cb));
 
-    if (AudioUnitInitialize(gMicUnit) != noErr) return -3;
+    if (AudioUnitInitialize(gMicUnit) != noErr) {
+        // Never leave a non-NULL, UNINITIALIZED unit behind: every other entry
+        // point here treats `gMicUnit != NULL` as "ready", so a poisoned handle
+        // made mic_start skip reconfigure and start a dead unit — the HUD and the
+        // blips still fired while zero samples were captured, permanently.
+        AudioComponentInstanceDispose(gMicUnit);
+        gMicUnit = NULL;
+        return -3;
+    }
+    gConfiguredDevice = dev;
     return 0;
 }
 
@@ -1191,6 +1212,11 @@ int shriflow_mic_prewarm(void) {
 }
 
 int shriflow_mic_start(void (*cb)(void *, const float *, size_t, uint64_t), void *ctx) {
+    // Re-resolve the device on every start. The unit is bound once and lives for
+    // the whole process, so without this a mic plugged in AFTER launch never got
+    // used — the picker would show it as selected while capture stayed on the
+    // device that happened to be present at boot. One cheap property read.
+    if (gMicUnit && preferred_input_device() != gConfiguredDevice) shriflow_mic_teardown();
     if (!gMicUnit) {
         int rc = mic_configure();
         if (rc != 0) return rc;
@@ -1230,6 +1256,7 @@ void shriflow_mic_teardown(void) {
         AudioComponentInstanceDispose(gMicUnit);
         gMicUnit = NULL;
     }
+    gConfiguredDevice = kAudioObjectUnknown;
 }
 
 // Point capture at `uid` ("" = follow the system default). Rebuilds the unit:
@@ -1241,8 +1268,14 @@ void shriflow_mic_teardown(void) {
 // rebuild cost stays off the record-start budget. Recording must be idle.
 int shriflow_mic_set_device(const char *uid, size_t len) {
     if (len >= sizeof(gPreferredUID)) return -1;
-    memcpy(gPreferredUID, uid ? uid : "", len);
-    gPreferredUID[len] = 0;
+    char next[sizeof(gPreferredUID)];
+    memcpy(next, uid ? uid : "", len);
+    next[len] = 0;
+    // Nothing changed and the unit is live → keep the prewarm. boot() calls this
+    // right after Platform.start() has already configured, so without this guard
+    // every launch threw away the pre-warmed unit and re-opened the HAL.
+    if (gMicUnit && strcmp(gPreferredUID, next) == 0) return 0;
+    memcpy(gPreferredUID, next, len + 1);
     shriflow_mic_teardown();
     return mic_configure(); // re-prewarm so the next dictation starts instantly
 }

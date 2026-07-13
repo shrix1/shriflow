@@ -1456,8 +1456,12 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         // recording that is already running.
         .pick_mic_device => |uid| {
             model.open_picker = .none;
-            if (model.session_state != .idle) return;
-            model.settings.mic_device = contracts.Buf(64).init(uid);
+            // sessionActive, NOT `!= .idle`: `.err` is sticky (any failed dictation,
+            // including the common "didn't catch any speech", parks the state there
+            // until the next recording), and `.card` is just a shown result. Gating on
+            // `!= .idle` made the picker silently do nothing after any failure.
+            if (sessionActive(model)) return;
+            model.settings.mic_device = contracts.Buf(128).init(uid);
             session.platform.mic.setDevice(uid);
             persistSettings(model, fx);
         },
@@ -1691,19 +1695,25 @@ var g_tray_hidden: bool = false;
 /// window comes back by relaunching Shriflow.
 fn reconcileTray(model: *const Model, fx: *Effects) void {
     const want_hidden = model.settings.hide_menu_bar_icon;
-    if (want_hidden == g_tray_hidden) return;
     const services = fx.services orelse return; // no platform services → try again next tick
     if (want_hidden) {
+        // RE-ASSERTED every tick, deliberately not latched. The SDK owns the status
+        // item's install frame, and it can (re)create the icon after we have already
+        // run — a one-shot removal would then "succeed" against a tray that did not
+        // exist yet, latch, and leave the icon up forever with the setting saying
+        // hidden. Removing an already-gone item is a nil check, so this is free.
         services.removeTray() catch return;
-    } else {
-        services.createTray(.{
-            .title = tray_title,
-            .icon_path = trayIconPath(),
-            .tooltip = tray_tooltip,
-            .items = &tray_items,
-        }) catch return;
+        g_tray_hidden = true;
+        return;
     }
-    g_tray_hidden = want_hidden; // only on success — a failure retries next tick
+    if (!g_tray_hidden) return; // already showing — don't rebuild it every tick
+    services.createTray(.{
+        .title = tray_title,
+        .icon_path = trayIconPath(),
+        .tooltip = tray_tooltip,
+        .items = &tray_items,
+    }) catch return;
+    g_tray_hidden = false;
 }
 
 pub fn main(init: std.process.Init) !void {

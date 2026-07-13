@@ -177,7 +177,7 @@ pub fn deserialize(alloc: std.mem.Allocator, bytes: []const u8) Settings {
     def.paste_last_binding = readBinding(o, "paste_last_binding", def.paste_last_binding);
 
     def.language = bufField(8, o, "language", def.language);
-    def.mic_device = bufField(64, o, "mic_device", def.mic_device);
+    def.mic_device = bufField(128, o, "mic_device", def.mic_device);
     def.launch_at_login = boolField(o, "launch_at_login", def.launch_at_login);
     def.hide_menu_bar_icon = boolField(o, "hide_menu_bar_icon", def.hide_menu_bar_icon);
     def.history_enabled = boolField(o, "history_enabled", def.history_enabled);

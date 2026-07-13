@@ -24,8 +24,8 @@ extern fn shriflow_mic_device_at(idx: c_int, uid: [*]u8, uid_cap: usize, name: [
 /// One selectable audio input, as CoreAudio reports it. `uid` is what gets
 /// persisted — device IDs are reassigned across reboots and re-plugs, UIDs are not.
 pub const InputDevice = struct {
-    uid: contracts.Buf(64),
-    name: contracts.Buf(64),
+    uid: contracts.Buf(128), // must match Settings.mic_device — see the note there
+    name: contracts.Buf(128),
 };
 
 /// Most inputs we will ever offer. A Mac with more than this many mics is not a
@@ -44,8 +44,8 @@ pub fn listDevices(out: *[max_input_devices]InputDevice) usize {
         var name: [128]u8 = undefined;
         if (shriflow_mic_device_at(@intCast(i), &uid, uid.len, &name, name.len) != 0) continue;
         out[n] = .{
-            .uid = contracts.Buf(64).init(std.mem.sliceTo(&uid, 0)),
-            .name = contracts.Buf(64).init(std.mem.sliceTo(&name, 0)),
+            .uid = contracts.Buf(128).init(std.mem.sliceTo(&uid, 0)),
+            .name = contracts.Buf(128).init(std.mem.sliceTo(&name, 0)),
         };
         n += 1;
     }

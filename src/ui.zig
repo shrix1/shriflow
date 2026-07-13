@@ -236,7 +236,7 @@ pub fn hasEntries(entries: []const HistEntry) bool {
 pub const HistEntryOwned = struct {
     id: u32 = 0,
     ts_ms: i64 = 0,
-    text: contracts.Buf(1024) = .{},
+    text: contracts.Buf(2048) = .{},
     app: contracts.Buf(128) = .{},
     engine: EngineId = .groq,
     words: u32 = 0,
@@ -345,16 +345,18 @@ pub fn previewText(arena: std.mem.Allocator, full: []const u8, max_bytes: usize)
         out[n] = c;
         n += 1;
     }
+    // Drop a dangling multi-byte UTF-8 sequence. This runs UNCONDITIONALLY, not
+    // only when we truncated: the stored transcript can already have been cut
+    // mid-codepoint by the entry buffer upstream, and rendering those orphan bytes
+    // put a tofu box at the end of long dictations.
+    var p = n;
+    while (p > 0 and (out[p - 1] & 0xC0) == 0x80) p -= 1; // scan continuations
+    if (p > 0 and out[p - 1] >= 0xC0) {
+        const lead = out[p - 1];
+        const expect: usize = if (lead >= 0xF0) 4 else if (lead >= 0xE0) 3 else 2;
+        if (n - (p - 1) != expect) n = p - 1; // incomplete — remove it
+    }
     if (truncated) {
-        // If the cut landed inside a multi-byte UTF-8 sequence, drop the
-        // incomplete tail (a COMPLETE trailing char is kept as-is).
-        var p = n;
-        while (p > 0 and (out[p - 1] & 0xC0) == 0x80) p -= 1; // scan continuations
-        if (p > 0 and out[p - 1] >= 0xC0) {
-            const lead = out[p - 1];
-            const expect: usize = if (lead >= 0xF0) 4 else if (lead >= 0xE0) 3 else 2;
-            if (n - (p - 1) != expect) n = p - 1; // incomplete — remove it
-        }
         @memcpy(out[n .. n + "…".len], "…");
         n += "…".len;
     }
@@ -908,6 +910,46 @@ test "mic options always offer System default and mark the current pick" {
     try std.testing.expect(!yeti[0].selected);
     try std.testing.expect(yeti[2].selected);
     try std.testing.expectEqualStrings("Yeti Stereo Microphone", micName(&devices, "AppleUSBAudioEngine:Blue:Yeti"));
+}
+
+test "a real USB mic UID survives the round-trip without being cut" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // The actual CoreAudio UID shape for a USB mic — 70+ bytes. At Buf(64) this
+    // was silently truncated, so the UID we stored could never strcmp-match the
+    // real device again: the picker showed the Yeti as selected while capture
+    // quietly kept using the built-in mic.
+    const yeti_uid = "AppleUSBAudioEngine:Blue Microphones:Yeti Stereo Microphone:797_2019/06/12:1,2";
+    try std.testing.expect(yeti_uid.len > 64);
+
+    var stored = contracts.Buf(128).init(yeti_uid);
+    try std.testing.expectEqualStrings(yeti_uid, stored.slice()); // no silent cut
+
+    const devices = [_]MicDevice{.{ .uid = yeti_uid, .name = "Yeti Stereo Microphone" }};
+    const opts = micOptions(&devices, stored.slice(), a);
+    try std.testing.expectEqual(@as(usize, 2), opts.len); // default + the Yeti, no phantom "unplugged" row
+    try std.testing.expect(opts[1].selected);
+    try std.testing.expectEqualStrings("Yeti Stereo Microphone", micName(&devices, stored.slice()));
+}
+
+test "a transcript cut mid-codepoint upstream never renders orphan bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // The stored entry buffer can cut the text mid-UTF-8 (a long dictation hits the
+    // Buf cap). previewText no longer truncates, so its repair has to run anyway —
+    // otherwise those orphan bytes render as a tofu box at the end of the row.
+    const cut = "hello world\xE2\x80"; // a dangling 2-of-3 bytes of "…"
+    const out = previewText(a, cut, cut.len);
+    try std.testing.expectEqualStrings("hello world", out);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+
+    // A COMPLETE trailing multi-byte char is still kept intact.
+    const whole = "caf\u{00E9}";
+    try std.testing.expectEqualStrings(whole, previewText(a, whole, whole.len));
 }
 
 test "a mic that was unplugged still shows, rather than silently reverting" {

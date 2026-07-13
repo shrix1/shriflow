@@ -119,7 +119,7 @@ pub const Entry = struct {
     engine: contracts.EngineId = .groq,
     outcome: contracts.InjectOutcome = .injected,
     app_bundle_id: contracts.Buf(128) = .{},
-    text: contracts.Buf(1024) = .{},
+    text: contracts.Buf(2048) = .{},
 };
 
 /// Parse one JSONL line into a display Entry; null on malformed/blank lines
@@ -143,7 +143,7 @@ pub fn parseEntry(alloc: std.mem.Allocator, line: []const u8) ?Entry {
         if (std.meta.stringToEnum(contracts.InjectOutcome, s)) |oc| e.outcome = oc;
     }
     if (strField(o, "app_bundle_id")) |s| e.app_bundle_id = contracts.Buf(128).init(s);
-    if (strField(o, "text")) |s| e.text = contracts.Buf(1024).init(s);
+    if (strField(o, "text")) |s| e.text = contracts.Buf(2048).init(s);
     return e;
 }
 

@@ -464,7 +464,13 @@ pub const Settings = struct {
     /// CoreAudio UID of the chosen microphone. Empty = follow the system
     /// default. A UID and not an AudioDeviceID: ids are reassigned across
     /// reboots and re-plugs, UIDs survive both.
-    mic_device: Buf(64) = .{},
+    ///
+    /// 128, NOT 64: a USB mic's UID is
+    /// `AppleUSBAudioEngine:<maker>:<product>:<serial>:<iface>` and routinely runs
+    /// 70-80 bytes. Buf.set truncates SILENTLY, so a 64-byte cap stored a UID that
+    /// could never strcmp-match the real device again — the picker would show your
+    /// Yeti as selected while capture quietly used the built-in mic, forever.
+    mic_device: Buf(128) = .{},
     launch_at_login: bool = false,
     hide_menu_bar_icon: bool = false,
     history_enabled: bool = true,
