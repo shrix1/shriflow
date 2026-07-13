@@ -530,7 +530,9 @@ fn testLabel(s: TestState) []const u8 {
     };
 }
 
-pub fn providerRows(states: []const KeyState, editing: EngineId, arena: std.mem.Allocator) []const ProviderRow {
+/// `open` is whether the key editor is actually open; without it the default
+/// `edit` provider (groq) would render a permanently-expanded editor.
+pub fn providerRows(states: []const KeyState, editing: EngineId, open: bool, arena: std.mem.Allocator) []const ProviderRow {
     const out = arena.alloc(ProviderRow, key_providers.len) catch return &.{};
     for (key_providers, 0..) |id, i| {
         const st = states[i];
@@ -543,7 +545,7 @@ pub fn providerRows(states: []const KeyState, editing: EngineId, arena: std.mem.
             .name = engineName(id),
             .saved = st.saved,
             .masked = masked,
-            .editing = id == editing,
+            .editing = open and id == editing,
             .test_label = testLabel(st.test_state),
             .test_ok = st.test_state == .ok,
             .test_fail = st.test_state == .fail,
@@ -859,13 +861,17 @@ test "provider rows mask saved keys and mark the edited one" {
     defer arena_state.deinit();
     var states = [_]KeyState{.{}} ** key_providers.len;
     states[0] = .{ .saved = true, .last4 = contracts.Buf(4).init("a96b"), .test_state = .ok };
-    const rows = providerRows(&states, .openai, arena_state.allocator());
+    const rows = providerRows(&states, .openai, true, arena_state.allocator());
     try std.testing.expectEqual(EngineId.groq, rows[0].id);
     try std.testing.expectEqualStrings("....a96b", rows[0].masked);
     try std.testing.expect(rows[0].test_ok);
     // openai is index 1 in key_providers and is the one being edited.
     try std.testing.expect(rows[1].editing);
     try std.testing.expectEqualStrings("Not set", rows[1].masked);
+
+    // Editor closed → no row claims to be under edit, not even the default one.
+    const shut = providerRows(&states, .openai, false, arena_state.allocator());
+    for (shut) |r| try std.testing.expect(!r.editing);
 }
 
 test "local rows carry selection and install state together" {

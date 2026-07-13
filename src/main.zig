@@ -150,6 +150,7 @@ pub const Msg = union(enum) {
 
     // --- API keys ---
     edit_key: EngineId,
+    cancel_key_edit,
     key_input: canvas.TextInputEvent,
     save_key,
     test_key: EngineId,
@@ -218,6 +219,9 @@ pub const Model = struct {
     // API keys (seed)
     key_states: [ui.key_providers.len]ui.KeyState = default_key_states,
     key_edit: EngineId = .groq,
+    /// Is the inline key editor open? The row you pressed Edit on expands;
+    /// without this the default provider would always look like it was being edited.
+    key_editing: bool = false,
     key_draft: canvas.TextBuffer(256) = .{}, // modern sk-proj-… keys exceed 128
 
     // local model manager — honest "not installed" for every model until boot()'s
@@ -243,14 +247,14 @@ pub const Model = struct {
     // the field/iterable itself is never a direct binding, so it is declared
     // here to keep `native check --strict` quiet.
     pub const view_unbound = .{
-        "route",         "settings_section", "open_picker", "capturing",
-        "settings",      "stats",            "history",     "history_len",
-        "key_states",    "key_edit",         "key_draft",   "dl_state",
-        "dl_pct",        "confirm_delete",   "perms",       "playground",
-        "session_state", "clock",            "boot_ticks",
+        "route",                  "settings_section", "open_picker",    "capturing",
+        "settings",               "stats",            "history",        "history_len",
+        "key_states",             "key_edit",         "key_editing",    "key_draft",
+        "dl_state",               "dl_pct",           "confirm_delete", "perms",
+        "playground",             "session_state",    "clock",          "boot_ticks",
         // Read by update()/applyDownload, never rendered directly (the view uses
         // the per-row `active` flag and the selectedLocalMissing banner instead).
-         "selectedLocalInstalled",
+        "selectedLocalInstalled",
     };
 
     // -------- routing predicates --------
@@ -390,10 +394,7 @@ pub const Model = struct {
 
     // -------- API keys --------
     pub fn providerRows(m: *const Model, arena: std.mem.Allocator) []const ui.ProviderRow {
-        return ui.providerRows(&m.key_states, m.key_edit, arena);
-    }
-    pub fn keyEditName(m: *const Model) []const u8 {
-        return ui.engineName(m.key_edit);
+        return ui.providerRows(&m.key_states, m.key_edit, m.key_editing, arena);
     }
     pub fn keyDraftText(m: *const Model) []const u8 {
         return m.key_draft.text();
@@ -1323,6 +1324,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.route = .settings;
             model.settings_section = .transcription;
             model.key_edit = model.settings.formatter_engine;
+            model.key_editing = true; // open that provider's inline editor
             model.key_draft.clear();
             model.open_picker = .none;
         },
@@ -1431,6 +1433,11 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         // ---- API keys ----
         .edit_key => |id| {
             model.key_edit = id;
+            model.key_editing = true;
+            model.key_draft.clear();
+        },
+        .cancel_key_edit => {
+            model.key_editing = false;
             model.key_draft.clear();
         },
         .key_input => |edit| model.key_draft.apply(edit),
@@ -1459,6 +1466,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
                     .test_state = if (persisted) .idle else .fail,
                 };
                 model.key_draft.clear();
+                model.key_editing = false; // saved → collapse the row's editor
             }
         },
         .test_key => |id| {

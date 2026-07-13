@@ -216,29 +216,43 @@
                    an AI key for the grammar/punctuation cleanup step. -->
               <column gap="12">
                 <text foreground="text_muted">API keys</text>
-                <column gap="8" background="surface" radius="md" padding="16" border-color="border">
-                  <text>Key for {keyEditName}</text>
-                  <row gap="8" cross="center">
-                    <text-field grow="1" placeholder="Paste API key" text="{keyDraftText}" on-input="key_input" on-submit="save_key" label="API key" />
-                    <button variant="primary" on-press="save_key" disabled="{keyDraftEmpty}">Save</button>
-                  </row>
-                </column>
+                <!-- The editor lives INSIDE the row you pressed Edit on. It used to be a
+                     single detached field above the list, so pressing Edit on a provider
+                     further down changed a heading you could not see and the button read
+                     as dead. -->
                 <column gap="4">
                   <for each="providerRows" key="name" as="p">
-                    <row background="surface" radius="md" padding="12" cross="center" gap="12" border-color="border">
-                      <column grow="1" gap="2">
-                        <text>{p.name}</text>
-                        <text foreground="text_muted">{p.masked}</text>
+                    <!-- <card> z-stacks its children, so the row and the editor MUST share a
+                         single column child or they draw on top of each other. -->
+                    <card size="sm">
+                      <column gap="8">
+                        <row cross="center" gap="12">
+                          <column grow="1" gap="2">
+                            <text>{p.name}</text>
+                            <text foreground="text_muted">{p.masked}</text>
+                          </column>
+                          <if test="{p.test_ok}">
+                            <text foreground="success">{p.test_label}</text>
+                          </if>
+                          <if test="{p.test_fail}">
+                            <text foreground="destructive">{p.test_label}</text>
+                          </if>
+                          <if test="{p.editing}">
+                            <button variant="ghost" size="sm" on-press="cancel_key_edit">Cancel</button>
+                          </if>
+                          <else>
+                            <button variant="ghost" size="sm" on-press="edit_key:{p.id}">Edit</button>
+                          </else>
+                          <button variant="outline" size="sm" on-press="test_key:{p.id}">Test</button>
+                        </row>
+                        <if test="{p.editing}">
+                          <row gap="8" cross="center">
+                            <text-field grow="1" placeholder="Paste API key" text="{keyDraftText}" on-input="key_input" on-submit="save_key" label="API key" />
+                            <button variant="primary" on-press="save_key" disabled="{keyDraftEmpty}">Save</button>
+                          </row>
+                        </if>
                       </column>
-                      <if test="{p.test_ok}">
-                        <text foreground="success">{p.test_label}</text>
-                      </if>
-                      <if test="{p.test_fail}">
-                        <text foreground="destructive">{p.test_label}</text>
-                      </if>
-                      <button variant="ghost" size="sm" on-press="edit_key:{p.id}">Edit</button>
-                      <button variant="outline" size="sm" on-press="test_key:{p.id}">Test</button>
-                    </row>
+                    </card>
                   </for>
                 </column>
               </column>

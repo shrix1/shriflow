@@ -340,6 +340,42 @@ test "opening the provider dropdown and picking an option updates settings" {
     try testing.expectEqual(ui.Picker.none, model.open_picker); // picking closes it
 }
 
+test "Edit opens an inline editor on the row you pressed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .settings;
+    model.settings_section = .transcription;
+
+    // Nothing is being edited, so no key field is on screen anywhere — the
+    // default provider must not render a permanently-open editor.
+    var tree = try buildTree(arena, &model);
+    try testing.expect(findByLabel(tree.root, .text_field, "API key") == null);
+
+    // Press Edit on a provider far down the list (this is the one that looked
+    // dead: it used to retitle a field scrolled off the top of the page).
+    dispatch(&model, .{ .edit_key = .vercel_gateway });
+    try testing.expect(model.key_editing);
+    try testing.expectEqual(contracts.EngineId.vercel_gateway, model.key_edit);
+
+    // The editor exists now, and exactly one row owns it.
+    tree = try buildTree(arena, &model);
+    _ = try expectByLabel(tree.root, .text_field, "API key");
+    const rows = model.providerRows(arena);
+    var open: usize = 0;
+    for (rows) |r| {
+        if (r.editing) open += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), open);
+
+    // Cancel collapses it again.
+    dispatch(&model, .cancel_key_edit);
+    tree = try buildTree(arena, &model);
+    try testing.expect(findByLabel(tree.root, .text_field, "API key") == null);
+}
+
 test "the save-key button is disabled until the draft has text" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -348,6 +384,7 @@ test "the save-key button is disabled until the draft has text" {
     var model = main.initialModel();
     model.route = .settings;
     model.settings_section = .transcription;
+    model.key_editing = true; // the Save button only exists inside an OPEN row editor
 
     var tree = try buildTree(arena, &model);
     const save = try expectByText(tree.root, .button, "Save");
