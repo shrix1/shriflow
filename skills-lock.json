@@ -1,6 +1,12 @@
 {
   "version": 1,
   "skills": {
+    "brief-to-launch-video": {
+      "source": "clueso-ai/skills",
+      "sourceType": "github",
+      "skillPath": "skills/brief-to-launch-video/SKILL.md",
+      "computedHash": "7f72447cccdc9c1f0a5dc65420509217b96cee2bd768e4ad98b4c6776d56b74b"
+    },
     "native-sdk": {
       "source": "vercel-labs/native",
       "sourceType": "github",
