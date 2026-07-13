@@ -142,6 +142,8 @@ pub const Msg = union(enum) {
     // --- behavior ---
     toggle_launch_login,
     toggle_hide_menu_bar_icon,
+    toggle_mic_picker,
+    pick_mic_device: []const u8,
     toggle_history,
     toggle_offline_fallback,
     set_hud_placement: contracts.HudPlacement,
@@ -233,6 +235,12 @@ pub const Model = struct {
     // and cleared whenever the user navigates away from the list.
     confirm_delete: ?usize = null,
 
+    // Attached audio inputs, refreshed when Settings opens (CoreAudio is polled,
+    // not subscribed — a mic plugged in while Settings is already open shows up
+    // the next time you come back to it).
+    mics: [session.platform.mic.max_input_devices]session.platform.mic.InputDevice = @splat(.{ .uid = .{}, .name = .{} }),
+    mic_count: usize = 0,
+
     // onboarding: unknown until boot()'s check_permissions reports real TCC state
     perms: [3]contracts.PermState = .{ .unknown, .unknown, .unknown },
     playground: canvas.TextBuffer(256) = .{},
@@ -255,6 +263,8 @@ pub const Model = struct {
         // Read by update()/applyDownload, never rendered directly (the view uses
         // the per-row `active` flag and the selectedLocalMissing banner instead).
         "selectedLocalInstalled",
+        // The device list is reached through micOptions()/micName(), never iterated raw.
+        "mics",             "mic_count",
     };
 
     // -------- routing predicates --------
@@ -403,6 +413,25 @@ pub const Model = struct {
         return m.key_draft.text().len == 0;
     }
 
+    // -------- microphone --------
+    /// Borrowed view of the attached inputs (the Model owns the backing Bufs).
+    fn micList(m: *const Model, arena: std.mem.Allocator) []const ui.MicDevice {
+        const out = arena.alloc(ui.MicDevice, m.mic_count) catch return &.{};
+        for (0..m.mic_count) |i| {
+            out[i] = .{ .uid = m.mics[i].uid.slice(), .name = m.mics[i].name.slice() };
+        }
+        return out;
+    }
+    pub fn micOptions(m: *const Model, arena: std.mem.Allocator) []const ui.MicOption {
+        return ui.micOptions(m.micList(arena), m.settings.mic_device.slice(), arena);
+    }
+    pub fn micName(m: *const Model, arena: std.mem.Allocator) []const u8 {
+        return ui.micName(m.micList(arena), m.settings.mic_device.slice());
+    }
+    pub fn pkMic(m: *const Model) bool {
+        return m.open_picker == .mic_device;
+    }
+
     // -------- behavior toggles (bound as `checked=`) --------
     pub fn launchAtLogin(m: *const Model) bool {
         return m.settings.launch_at_login;
@@ -511,6 +540,13 @@ fn resolveModelsDir() void {
     if (dir.len == 0 or dir.len > g_models_dir_buf.len) return;
     @memcpy(g_models_dir_buf[0..dir.len], dir);
     g_models_dir = g_models_dir_buf[0..dir.len];
+}
+
+/// Re-read the attached audio inputs. CoreAudio is polled, not subscribed, so
+/// this runs when Settings (or the picker) opens rather than continuously — a mic
+/// plugged in mid-session appears the next time the user looks.
+fn refreshMics(model: *Model) void {
+    model.mic_count = session.platform.mic.listDevices(&model.mics);
 }
 
 /// Boot-time install scan: mark every local model whose file is actually on
@@ -913,6 +949,11 @@ fn boot(model: *Model, fx: *Effects) void {
     // (honest not-installed otherwise) — no fake seed state.
     scanInstalledModels(model);
 
+    // Point capture at the mic the user chose BEFORE the first dictation. The shim
+    // falls back to the system default on its own if that device is gone.
+    refreshMics(model);
+    session.platform.mic.setDevice(model.settings.mic_device.slice());
+
     // The repeating drain: every poll_interval_ms, fold the platform Bridge and
     // the engine bus into the app as ordinary Msgs (the fallback path that
     // always works; P1's dispatch_async fast path is an optimization on top).
@@ -1306,6 +1347,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         .open_settings => {
             model.route = .settings;
             model.open_picker = .none;
+            refreshMics(model);
         },
         .close_settings => {
             model.route = .main;
@@ -1398,6 +1440,25 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         // ---- behavior ----
         .toggle_launch_login => {
             model.settings.launch_at_login = !model.settings.launch_at_login;
+            persistSettings(model, fx);
+        },
+        // Re-enumerate on open: a mic plugged in since boot should be there.
+        .toggle_mic_picker => {
+            if (model.open_picker == .mic_device) {
+                model.open_picker = .none;
+            } else {
+                refreshMics(model);
+                model.open_picker = .mic_device;
+            }
+        },
+        // Applies immediately — switching input rebuilds the audio unit, so it is
+        // refused mid-dictation rather than yanking the mic out from under a
+        // recording that is already running.
+        .pick_mic_device => |uid| {
+            model.open_picker = .none;
+            if (model.session_state != .idle) return;
+            model.settings.mic_device = contracts.Buf(64).init(uid);
+            session.platform.mic.setDevice(uid);
             persistSettings(model, fx);
         },
         // The next tick's reconcileTray puts this on screen (or takes it off).

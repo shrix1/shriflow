@@ -962,11 +962,13 @@ void shriflow_hud_apply(int state, const char *text, size_t text_len, int hint_n
 
 // ================================================= mic: AudioUnit HAL input
 
-// CoreAudio (default-device query + hot-swap) is not linked; dlopen it once.
+// CoreAudio (device query + enumeration) is not linked; dlopen it once.
 typedef OSStatus (*AOGetData_t)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *);
+typedef OSStatus (*AOGetSize_t)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *);
 typedef OSStatus (*AOAddListener_t)(AudioObjectID, const AudioObjectPropertyAddress *, AudioObjectPropertyListenerProc, void *);
 
 static AOGetData_t pAOGetData;
+static AOGetSize_t pAOGetSize;
 static AOAddListener_t pAOAddListener;
 
 static void coreaudio_load(void) {
@@ -975,10 +977,16 @@ static void coreaudio_load(void) {
         void *h = dlopen("/System/Library/Frameworks/CoreAudio.framework/CoreAudio", RTLD_LAZY);
         if (h) {
             pAOGetData = (AOGetData_t)dlsym(h, "AudioObjectGetPropertyData");
+            pAOGetSize = (AOGetSize_t)dlsym(h, "AudioObjectGetPropertyDataSize");
             pAOAddListener = (AOAddListener_t)dlsym(h, "AudioObjectAddPropertyListener");
         }
     });
 }
+
+// The device the user picked, as a CoreAudio device UID. Empty = follow the
+// system default. A UID (not an AudioDeviceID) is what gets persisted: device
+// IDs are reassigned across reboots and re-plugs, UIDs are stable.
+static char gPreferredUID[128];
 
 #ifndef kAudioObjectPropertyElementMain
 #define kAudioObjectPropertyElementMain 0
@@ -1005,6 +1013,100 @@ static AudioDeviceID default_input_device(void) {
     UInt32 sz = sizeof(dev);
     pAOGetData(kAudioObjectSystemObject, &addr, 0, NULL, &sz, &dev);
     return dev;
+}
+
+// --------------------------------------------- input-device enumeration
+
+// A device is an INPUT device iff it exposes at least one input channel.
+// Output-only devices (speakers, displays) share the same device list.
+static int device_input_channels(AudioDeviceID dev) {
+    if (!pAOGetData || !pAOGetSize) return 0;
+    AudioObjectPropertyAddress addr = {kAudioDevicePropertyStreamConfiguration,
+                                       kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain};
+    UInt32 sz = 0;
+    if (pAOGetSize(dev, &addr, 0, NULL, &sz) != noErr || sz == 0) return 0;
+    AudioBufferList *list = (AudioBufferList *)malloc(sz);
+    if (!list) return 0;
+    int channels = 0;
+    if (pAOGetData(dev, &addr, 0, NULL, &sz, list) == noErr) {
+        for (UInt32 i = 0; i < list->mNumberBuffers; i++) channels += list->mBuffers[i].mNumberChannels;
+    }
+    free(list);
+    return channels;
+}
+
+// Copy a CFString device property out as UTF-8. Returns 0 on success.
+static int device_string(AudioDeviceID dev, AudioObjectPropertySelector sel, char *out, size_t cap) {
+    if (!pAOGetData || cap == 0) return -1;
+    out[0] = 0;
+    AudioObjectPropertyAddress addr = {sel, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    CFStringRef str = NULL;
+    UInt32 sz = sizeof(str);
+    if (pAOGetData(dev, &addr, 0, NULL, &sz, &str) != noErr || !str) return -1;
+    // CFStringGetCString NUL-terminates; ARC does not manage CF objects.
+    Boolean ok = CFStringGetCString(str, out, (CFIndex)cap, kCFStringEncodingUTF8);
+    CFRelease(str);
+    return ok ? 0 : -1;
+}
+
+// Fill `ids` with every input-capable device. Returns how many were written.
+static int input_devices(AudioDeviceID *ids, int cap) {
+    coreaudio_load();
+    if (!pAOGetData || !pAOGetSize) return 0;
+    AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDevices,
+                                       kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    UInt32 sz = 0;
+    if (pAOGetSize(kAudioObjectSystemObject, &addr, 0, NULL, &sz) != noErr || sz == 0) return 0;
+    UInt32 total = sz / (UInt32)sizeof(AudioDeviceID);
+    AudioDeviceID *all = (AudioDeviceID *)malloc(sz);
+    if (!all) return 0;
+    int n = 0;
+    if (pAOGetData(kAudioObjectSystemObject, &addr, 0, NULL, &sz, all) == noErr) {
+        for (UInt32 i = 0; i < total && n < cap; i++) {
+            if (device_input_channels(all[i]) > 0) ids[n++] = all[i];
+        }
+    }
+    free(all);
+    return n;
+}
+
+static AudioDeviceID device_for_uid(const char *uid) {
+    if (!uid || !uid[0]) return kAudioObjectUnknown;
+    AudioDeviceID ids[64];
+    int n = input_devices(ids, 64);
+    char buf[128];
+    for (int i = 0; i < n; i++) {
+        if (device_string(ids[i], kAudioDevicePropertyDeviceUID, buf, sizeof(buf)) == 0 &&
+            strcmp(buf, uid) == 0)
+            return ids[i];
+    }
+    return kAudioObjectUnknown; // unplugged since it was chosen → caller falls back
+}
+
+// The device capture should actually open: the user's pick when it is still
+// present, otherwise the system default. An unplugged mic silently degrades to
+// the built-in one rather than failing to record.
+static AudioDeviceID preferred_input_device(void) {
+    AudioDeviceID dev = device_for_uid(gPreferredUID);
+    if (dev != kAudioObjectUnknown) return dev;
+    return default_input_device();
+}
+
+// ---- exported to Zig (src/platform/mic.zig) ----
+
+int shriflow_mic_device_count(void) {
+    AudioDeviceID ids[64];
+    return input_devices(ids, 64);
+}
+
+// Write device `idx`'s UID and human name. Returns 0 on success.
+int shriflow_mic_device_at(int idx, char *uid, size_t uid_cap, char *name, size_t name_cap) {
+    AudioDeviceID ids[64];
+    int n = input_devices(ids, 64);
+    if (idx < 0 || idx >= n) return -1;
+    if (device_string(ids[idx], kAudioDevicePropertyDeviceUID, uid, uid_cap) != 0) return -2;
+    if (device_string(ids[idx], kAudioObjectPropertyName, name, name_cap) != 0) return -3;
+    return 0;
 }
 
 static OSStatus mic_render_cb(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts,
@@ -1059,7 +1161,7 @@ static int mic_configure(void) {
     AudioUnitSetProperty(gMicUnit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &one, sizeof(one));
     AudioUnitSetProperty(gMicUnit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &zero, sizeof(zero));
 
-    AudioDeviceID dev = default_input_device();
+    AudioDeviceID dev = preferred_input_device();
     if (dev != kAudioObjectUnknown)
         AudioUnitSetProperty(gMicUnit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &dev, sizeof(dev));
 
@@ -1128,6 +1230,21 @@ void shriflow_mic_teardown(void) {
         AudioComponentInstanceDispose(gMicUnit);
         gMicUnit = NULL;
     }
+}
+
+// Point capture at `uid` ("" = follow the system default). Rebuilds the unit:
+// kAudioOutputUnitProperty_CurrentDevice may only be set on a stopped unit, and
+// changing it resets the input bus stream format — so the whole configure path
+// (which re-applies the 16 kHz mono ASBD) has to run again. Returns 0 on success.
+//
+// Callers do this from the settings interaction, never on key-down, so the
+// rebuild cost stays off the record-start budget. Recording must be idle.
+int shriflow_mic_set_device(const char *uid, size_t len) {
+    if (len >= sizeof(gPreferredUID)) return -1;
+    memcpy(gPreferredUID, uid ? uid : "", len);
+    gPreferredUID[len] = 0;
+    shriflow_mic_teardown();
+    return mic_configure(); // re-prewarm so the next dictation starts instantly
 }
 
 // ============================================ mic permission (AVFoundation)

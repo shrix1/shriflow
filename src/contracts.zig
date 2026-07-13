@@ -461,6 +461,10 @@ pub const Settings = struct {
     paste_last_binding: Binding = .{ .kind = .chord, .key_code = 9, .opt = true, .shift = true }, // ⌥⇧V
 
     language: Buf(8) = .{},
+    /// CoreAudio UID of the chosen microphone. Empty = follow the system
+    /// default. A UID and not an AudioDeviceID: ids are reassigned across
+    /// reboots and re-plugs, UIDs survive both.
+    mic_device: Buf(64) = .{},
     launch_at_login: bool = false,
     hide_menu_bar_icon: bool = false,
     history_enabled: bool = true,

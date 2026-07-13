@@ -3,7 +3,8 @@
 //! it delivers 16 kHz mono float32 batches on a background queue to `onFrames`,
 //! which converts to i16, fills the STT ring, streams `.audio_chunk`, and
 //! emits `.audio_level` at contracts.level_update_hz — all via the Bridge, off
-//! the loop thread. Device hot-swap is handled inside the shim.
+//! the loop thread. The input device is the user's pick (settings.mic_device, a
+//! stable CoreAudio UID) when it is still plugged in, else the system default.
 
 const std = @import("std");
 const contracts = @import("../contracts.zig");
@@ -16,6 +17,47 @@ extern fn shriflow_mic_prewarm() c_int;
 extern fn shriflow_mic_start(cb: FramesCb, ctx: ?*anyopaque) c_int;
 extern fn shriflow_mic_stop() void;
 extern fn shriflow_mic_teardown() void;
+extern fn shriflow_mic_device_count() c_int;
+extern fn shriflow_mic_set_device(uid: [*]const u8, len: usize) c_int;
+extern fn shriflow_mic_device_at(idx: c_int, uid: [*]u8, uid_cap: usize, name: [*]u8, name_cap: usize) c_int;
+
+/// One selectable audio input, as CoreAudio reports it. `uid` is what gets
+/// persisted — device IDs are reassigned across reboots and re-plugs, UIDs are not.
+pub const InputDevice = struct {
+    uid: contracts.Buf(64),
+    name: contracts.Buf(64),
+};
+
+/// Most inputs we will ever offer. A Mac with more than this many mics is not a
+/// case worth growing the Model for.
+pub const max_input_devices: usize = 8;
+
+/// Enumerate the input devices currently attached. Cheap CoreAudio property
+/// reads on the calling (loop) thread — called when settings open, not per frame.
+pub fn listDevices(out: *[max_input_devices]InputDevice) usize {
+    if (@import("builtin").is_test) return 0; // no CoreAudio in unit tests
+    const total: usize = @intCast(@max(0, shriflow_mic_device_count()));
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < total and n < out.len) : (i += 1) {
+        var uid: [128]u8 = undefined;
+        var name: [128]u8 = undefined;
+        if (shriflow_mic_device_at(@intCast(i), &uid, uid.len, &name, name.len) != 0) continue;
+        out[n] = .{
+            .uid = contracts.Buf(64).init(std.mem.sliceTo(&uid, 0)),
+            .name = contracts.Buf(64).init(std.mem.sliceTo(&name, 0)),
+        };
+        n += 1;
+    }
+    return n;
+}
+
+/// Point capture at `uid`; empty follows the system default. Rebuilds the audio
+/// unit, so it must not run mid-recording (callers gate on an idle session).
+pub fn setDevice(uid: []const u8) void {
+    if (@import("builtin").is_test) return;
+    _ = shriflow_mic_set_device(uid.ptr, uid.len);
+}
 
 /// Samples per RMS level update (16000 / 30 ≈ 533).
 pub const samples_per_level: usize = contracts.sample_rate_hz / contracts.level_update_hz;

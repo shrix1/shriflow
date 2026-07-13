@@ -56,6 +56,7 @@ const Dto = struct {
     dictation_binding: BindingDto,
     paste_last_binding: BindingDto,
     language: []const u8,
+    mic_device: []const u8,
     launch_at_login: bool,
     hide_menu_bar_icon: bool,
     history_enabled: bool,
@@ -83,6 +84,7 @@ pub fn serialize(alloc: std.mem.Allocator, s: *const Settings) ![]u8 {
         .dictation_binding = bindingDto(s.dictation_binding),
         .paste_last_binding = bindingDto(s.paste_last_binding),
         .language = s.language.slice(),
+        .mic_device = s.mic_device.slice(),
         .launch_at_login = s.launch_at_login,
         .hide_menu_bar_icon = s.hide_menu_bar_icon,
         .history_enabled = s.history_enabled,
@@ -175,6 +177,7 @@ pub fn deserialize(alloc: std.mem.Allocator, bytes: []const u8) Settings {
     def.paste_last_binding = readBinding(o, "paste_last_binding", def.paste_last_binding);
 
     def.language = bufField(8, o, "language", def.language);
+    def.mic_device = bufField(64, o, "mic_device", def.mic_device);
     def.launch_at_login = boolField(o, "launch_at_login", def.launch_at_login);
     def.hide_menu_bar_icon = boolField(o, "hide_menu_bar_icon", def.hide_menu_bar_icon);
     def.history_enabled = boolField(o, "history_enabled", def.history_enabled);

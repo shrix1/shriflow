@@ -32,6 +32,7 @@ pub const Picker = enum {
     cloud_model,
     formatter_engine,
     formatter_model,
+    mic_device,
 };
 
 /// Which binding the keybind recorder is currently capturing for.
@@ -435,6 +436,46 @@ pub fn hudPlacementOptions(current: contracts.HudPlacement, arena: std.mem.Alloc
     const out = arena.alloc(HudPlacementOption, all.len) catch return &.{};
     for (all, 0..) |p, i| out[i] = .{ .id = p, .name = hudPlacementName(p), .selected = p == current };
     return out;
+}
+
+// ------------------------------------------------------- microphone input
+
+/// A row in the microphone picker. `id` is the CoreAudio UID; the empty id is
+/// the "System default" entry, which is always offered and always first.
+pub const MicOption = struct { id: []const u8, name: []const u8, selected: bool };
+
+pub const system_default_mic = "System default";
+
+/// "System default" plus every attached input. `current` is settings.mic_device.
+///
+/// A device that was picked and has since been UNPLUGGED still gets a row (named
+/// with what we persisted, marked selected) — dropping it would silently reset the
+/// selection to default and hide the fact that the chosen mic is gone.
+pub fn micOptions(devices: []const MicDevice, current: []const u8, arena: std.mem.Allocator) []const MicOption {
+    var missing = current.len > 0;
+    for (devices) |d| {
+        if (std.mem.eql(u8, d.uid, current)) missing = false;
+    }
+    const n = 1 + devices.len + @as(usize, if (missing) 1 else 0);
+    const out = arena.alloc(MicOption, n) catch return &.{};
+    out[0] = .{ .id = "", .name = system_default_mic, .selected = current.len == 0 };
+    for (devices, 0..) |d, i| {
+        out[i + 1] = .{ .id = d.uid, .name = d.name, .selected = std.mem.eql(u8, d.uid, current) };
+    }
+    if (missing) out[n - 1] = .{ .id = current, .name = "Selected mic (unplugged)", .selected = true };
+    return out;
+}
+
+/// Borrowed view of one input device (the Model owns the Bufs).
+pub const MicDevice = struct { uid: []const u8, name: []const u8 };
+
+/// The name to show for the CURRENT pick, for the closed picker.
+pub fn micName(devices: []const MicDevice, current: []const u8) []const u8 {
+    if (current.len == 0) return system_default_mic;
+    for (devices) |d| {
+        if (std.mem.eql(u8, d.uid, current)) return d.name;
+    }
+    return "Selected mic (unplugged)";
 }
 
 /// Settings → Behavior "Dictation sounds": each theme pairs a start blip with
@@ -843,6 +884,45 @@ test "gateway formatter catalog: spread of small/fast models, pricing on every r
     const opts = modelOptions(cat, "openai/gpt-oss-20b", arena_state.allocator());
     try std.testing.expect(std.mem.indexOf(u8, opts[1].name, "$0.05 in / $0.08 out") != null);
     try std.testing.expectEqualStrings("GPT-OSS 20B", modelName(cat, "openai/gpt-oss-20b"));
+}
+
+test "mic options always offer System default and mark the current pick" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const devices = [_]MicDevice{
+        .{ .uid = "BuiltInMicrophoneDevice", .name = "MacBook Pro Microphone" },
+        .{ .uid = "AppleUSBAudioEngine:Blue:Yeti", .name = "Yeti Stereo Microphone" },
+    };
+
+    // Nothing chosen → System default is the selection.
+    const def = micOptions(&devices, "", a);
+    try std.testing.expectEqual(@as(usize, 3), def.len);
+    try std.testing.expectEqualStrings(system_default_mic, def[0].name);
+    try std.testing.expect(def[0].selected);
+    try std.testing.expect(!def[1].selected);
+    try std.testing.expectEqualStrings(system_default_mic, micName(&devices, ""));
+
+    // A specific mic chosen → that row is selected, default is not.
+    const yeti = micOptions(&devices, "AppleUSBAudioEngine:Blue:Yeti", a);
+    try std.testing.expect(!yeti[0].selected);
+    try std.testing.expect(yeti[2].selected);
+    try std.testing.expectEqualStrings("Yeti Stereo Microphone", micName(&devices, "AppleUSBAudioEngine:Blue:Yeti"));
+}
+
+test "a mic that was unplugged still shows, rather than silently reverting" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const devices = [_]MicDevice{.{ .uid = "BuiltInMicrophoneDevice", .name = "MacBook Pro Microphone" }};
+
+    // The Yeti is gone, but it is still the user's choice — say so instead of
+    // quietly snapping the picker back to "System default" as if they never picked.
+    const opts = micOptions(&devices, "AppleUSBAudioEngine:Blue:Yeti", a);
+    try std.testing.expectEqual(@as(usize, 3), opts.len); // default + built-in + the missing one
+    try std.testing.expect(!opts[0].selected);
+    try std.testing.expect(opts[2].selected);
+    try std.testing.expectEqualStrings("Selected mic (unplugged)", opts[2].name);
 }
 
 test "hud placement options mark the current choice" {

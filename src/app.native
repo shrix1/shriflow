@@ -346,6 +346,27 @@
           <if test="{secBehavior}">
             <column gap="12">
               <text foreground="text_muted">Behavior</text>
+              <!-- Microphone: "System default" unless you pick a specific input.
+                   The list is re-read when the picker opens, so a mic plugged in
+                   after launch shows up without a restart. -->
+              <card size="sm">
+                <column gap="8">
+                  <column gap="2">
+                    <text>Microphone</text>
+                    <text foreground="text_muted">Which input Shriflow records from.</text>
+                  </column>
+                  <stack>
+                    <select on-press="toggle_mic_picker" placeholder="Microphone">{micName}</select>
+                    <if test="{pkMic}">
+                      <dropdown-menu anchor="below" anchor-alignment="stretch" on-dismiss="close_picker">
+                        <for each="micOptions" key="id" as="o">
+                          <menu-item selected="{o.selected}" on-press="pick_mic_device:{o.id}">{o.name}</menu-item>
+                        </for>
+                      </dropdown-menu>
+                    </if>
+                  </stack>
+                </column>
+              </card>
               <row background="surface" radius="md" padding="16" cross="center" gap="12" border-color="border">
                 <column grow="1" gap="2">
                   <text>Launch at login</text>
