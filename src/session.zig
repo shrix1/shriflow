@@ -261,7 +261,7 @@ pub const Session = struct {
 pub fn sttOptsFor(s: *const Session, api_key: []const u8, prev_tail: []const u8) contracts.SttOpts {
     const cloud = s.active.stt_mode == .cloud;
     var opts = contracts.SttOpts{
-        .engine = if (cloud) s.active.cloud_engine else .whispercpp,
+        .engine = if (cloud) s.active.cloud_engine else stt.models.localEngineForModel(s.active.local_model.slice()),
         .model = if (cloud) s.active.cloud_model else s.active.local_model,
         // Auto-detect on 1-3 s command clips is prime substitution territory;
         // empty pins English (Groq: an explicit language improves accuracy
@@ -313,7 +313,7 @@ pub fn isNearSilent(samples: []const i16) bool {
 
 /// Which engine id the active session transcribes with.
 pub fn sttEngineId(s: *const Session) contracts.EngineId {
-    return if (s.active.stt_mode == .cloud) s.active.cloud_engine else .whispercpp;
+    return if (s.active.stt_mode == .cloud) s.active.cloud_engine else stt.models.localEngineForModel(s.active.local_model.slice());
 }
 
 /// Whether to run the formatter on this transcript (off in settings, or too

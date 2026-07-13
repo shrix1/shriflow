@@ -13,7 +13,7 @@ pub const openai_compat = @import("format_openai_compat.zig");
 pub fn formatterFor(gpa: std.mem.Allocator, id: contracts.EngineId) ?contracts.Formatter {
     return switch (id) {
         .vercel_gateway, .groq, .cerebras, .gemini, .openai, .mistral, .custom_compat => openai_compat.formatter(gpa, id),
-        .whispercpp => null,
+        .whispercpp, .parakeet => null,
     };
 }
 

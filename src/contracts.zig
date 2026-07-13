@@ -77,13 +77,14 @@ pub const EngineId = enum {
     mistral,
     custom_compat,
     whispercpp,
+    parakeet,
     // formatter-only providers
     cerebras,
     gemini,
     vercel_gateway,
 
     pub fn isLocal(self: EngineId) bool {
-        return self == .whispercpp;
+        return self == .whispercpp or self == .parakeet;
     }
 };
 

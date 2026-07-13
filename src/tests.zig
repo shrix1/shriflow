@@ -135,6 +135,86 @@ test "a fresh install has no installed models and Download starts honestly" {
     try testing.expectEqual(@as(f32, 0), model.dl_pct[0]);
 }
 
+test "uninstalling a model takes two presses, and Cancel backs out of the first" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.route = .settings;
+    model.settings_section = .transcription;
+    model.settings.stt_mode = .local;
+    model.dl_state[0] = .installed; // Quality, on disk
+    model.dl_pct[0] = 1;
+
+    // An installed row offers to uninstall itself; nothing is armed yet.
+    var tree = try buildTree(arena, &model);
+    try testing.expect(anyText(tree.root, "Installed"));
+    try testing.expect(!anyText(tree.root, "Delete 574 MB?"));
+    const trash = try expectByLabel(tree.root, .button, "Uninstall model");
+    dispatch(&model, tree.msgForPointer(trash.id, .up).?);
+    try testing.expectEqual(@as(?usize, 0), model.confirm_delete);
+
+    // Armed: the row asks before it destroys 574 MB. Still installed — one press
+    // must never be enough.
+    tree = try buildTree(arena, &model);
+    try testing.expect(anyText(tree.root, "Delete 574 MB?"));
+    try testing.expect(model.dl_state[0] == .installed);
+    const cancel = try expectByText(tree.root, .button, "Cancel");
+    dispatch(&model, tree.msgForPointer(cancel.id, .up).?);
+    try testing.expectEqual(@as(?usize, null), model.confirm_delete);
+
+    // Backed out cleanly — the row is plain "Installed" again.
+    tree = try buildTree(arena, &model);
+    try testing.expect(anyText(tree.root, "Installed"));
+    try testing.expect(!anyText(tree.root, "Delete 574 MB?"));
+
+    // Re-arm, then confirm: now it goes.
+    dispatch(&model, .{ .ask_delete_model = "large-v3-turbo-q5_0" });
+    tree = try buildTree(arena, &model);
+    const del = try expectByText(tree.root, .button, "Delete");
+    dispatch(&model, tree.msgForPointer(del.id, .up).?);
+    try testing.expect(model.dl_state[0] == .available);
+    try testing.expectEqual(@as(f32, 0), model.dl_pct[0]);
+    try testing.expectEqual(@as(?usize, null), model.confirm_delete);
+
+    // The row is honestly back to not-installed, offering a re-download.
+    tree = try buildTree(arena, &model);
+    try testing.expect(anyText(tree.root, "Not installed"));
+    _ = try expectByText(tree.root, .button, "Download");
+}
+
+test "leaving the model list disarms a pending delete" {
+    var model = main.initialModel();
+    model.route = .settings;
+    model.settings_section = .transcription;
+    model.settings.stt_mode = .local;
+    model.dl_state[0] = .installed;
+
+    // Walking away must never leave a row one stray click from destruction.
+    dispatch(&model, .{ .ask_delete_model = "large-v3-turbo-q5_0" });
+    dispatch(&model, .close_settings);
+    try testing.expectEqual(@as(?usize, null), model.confirm_delete);
+
+    dispatch(&model, .{ .ask_delete_model = "large-v3-turbo-q5_0" });
+    dispatch(&model, .set_mode_cloud); // the list itself is gone
+    try testing.expectEqual(@as(?usize, null), model.confirm_delete);
+
+    dispatch(&model, .{ .ask_delete_model = "large-v3-turbo-q5_0" });
+    dispatch(&model, .{ .select_section = .formatting });
+    try testing.expectEqual(@as(?usize, null), model.confirm_delete);
+}
+
+test "a model mid-download cannot be deleted out from under its worker" {
+    var model = main.initialModel();
+    model.dl_state[0] = .downloading;
+    model.dl_pct[0] = 0.5;
+
+    dispatch(&model, .{ .delete_model = "large-v3-turbo-q5_0" });
+    try testing.expect(model.dl_state[0] == .downloading);
+    try testing.expectEqual(@as(f32, 0.5), model.dl_pct[0]);
+}
+
 // ---------------------------------------------------------------- settings
 
 test "section tabs switch the settings body" {
@@ -169,10 +249,12 @@ test "transcription mode switches to local and lists the on-device models with a
     try testing.expect(model.isLocal());
 
     tree = try buildTree(arena, &model);
-    // The unified list shows every on-device model by its friendly name…
-    try testing.expect(anyText(tree.root, "Quality"));
-    try testing.expect(anyText(tree.root, "Balanced"));
-    try testing.expect(anyText(tree.root, "Light"));
+    // The unified list shows every on-device model by its friendly name, across
+    // both local families…
+    try testing.expect(anyText(tree.root, "Whisper · Quality"));
+    try testing.expect(anyText(tree.root, "Whisper · Balanced"));
+    try testing.expect(anyText(tree.root, "Whisper · Light"));
+    try testing.expect(anyText(tree.root, "Parakeet · Fast"));
     // …and marks exactly one — the default (Balanced) — as selected.
     try testing.expect(anyText(tree.root, "· Selected"));
 }

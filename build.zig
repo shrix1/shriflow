@@ -10,22 +10,24 @@ const native_sdk = @import("native_sdk");
 
 pub fn build(b: *std.Build) void {
     const local_stt = b.option(bool, "local-stt", "Compile the whisper.cpp local STT engine") orelse false;
+    const parakeet_stt = b.option(bool, "parakeet-stt", "Compile the sherpa-onnx Parakeet local STT engine") orelse local_stt;
 
     const artifacts = native_sdk.addAppArtifacts(b, b.dependency("native_sdk", .{}), .{ .name = "shriflow" });
 
     const build_opts = b.addOptions();
     build_opts.addOption(bool, "local_stt", local_stt);
+    build_opts.addOption(bool, "parakeet_stt", parakeet_stt);
     const build_opts_mod = build_opts.createModule();
 
     // exe and tests may share one module (same optimize mode) or not; extend
     // each distinct module exactly once.
     const exe_mod = artifacts.exe.root_module;
     const test_mod = artifacts.tests.root_module;
-    extendModule(b, exe_mod, build_opts_mod, local_stt);
-    if (test_mod != exe_mod) extendModule(b, test_mod, build_opts_mod, local_stt);
+    extendModule(b, exe_mod, build_opts_mod, local_stt, parakeet_stt);
+    if (test_mod != exe_mod) extendModule(b, test_mod, build_opts_mod, local_stt, parakeet_stt);
 }
 
-fn extendModule(b: *std.Build, mod: *std.Build.Module, build_opts_mod: *std.Build.Module, local_stt: bool) void {
+fn extendModule(b: *std.Build, mod: *std.Build.Module, build_opts_mod: *std.Build.Module, local_stt: bool, parakeet_stt: bool) void {
     mod.addImport("shriflow_build", build_opts_mod);
 
     const target = mod.resolved_target orelse return;
@@ -63,6 +65,37 @@ fn extendModule(b: *std.Build, mod: *std.Build.Module, build_opts_mod: *std.Buil
     // `-Dlocal-stt=true`, so the default cloud-only build (and P0/other phases)
     // never pays the whisper build cost and links without any C++/Metal.
     if (local_stt) wireWhisper(b, mod);
+    if (parakeet_stt) wireSherpaOnnx(b, mod);
+}
+
+// sherpa-onnx is a pinned, static arm64 C API bundle fetched by
+// scripts/fetch-sherpa-onnx.sh. Keeping it outside the source tree avoids a
+// large binary blob in Git while producing a self-contained release binary.
+fn wireSherpaOnnx(b: *std.Build, mod: *std.Build.Module) void {
+    const root = "vendor/sherpa-onnx";
+    const header = root ++ "/include/sherpa-onnx/c-api/c-api.h";
+    b.build_root.handle.access(b.graph.io, header, .{}) catch
+        @panic("Parakeet runtime missing. Run scripts/fetch-sherpa-onnx.sh before building with -Dparakeet-stt=true.");
+
+    mod.link_libc = true;
+    mod.link_libcpp = true;
+    mod.addIncludePath(b.path(root ++ "/include"));
+    for ([_][]const u8{
+        "libsherpa-onnx-c-api.a",
+        "libsherpa-onnx-core.a",
+        "libonnxruntime.a",
+        "libkaldi-native-fbank-core.a",
+        "libkaldi-decoder-core.a",
+        "libkissfft-float.a",
+        "libssentencepiece_core.a",
+        "libsherpa-onnx-fst.a",
+        "libsherpa-onnx-fstfar.a",
+        "libsherpa-onnx-kaldifst-core.a",
+    }) |name| {
+        mod.addObjectFile(b.path(b.fmt("{s}/lib/{s}", .{ root, name })));
+    }
+    mod.linkFramework("CoreFoundation", .{});
+    mod.linkFramework("CoreML", .{});
 }
 
 // ---------------------------------------------------------------------------

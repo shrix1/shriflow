@@ -166,7 +166,15 @@
                           <text foreground="text_muted">{d.size} · {d.id}</text>
                         </column>
                         <if test="{d.installed}">
-                          <text foreground="success">Installed</text>
+                          <if test="{d.confirming}">
+                            <text foreground="text_muted">Delete {d.size}?</text>
+                            <button variant="destructive" size="sm" on-press="delete_model:{d.id}">Delete</button>
+                            <button variant="ghost" size="sm" on-press="cancel_delete">Cancel</button>
+                          </if>
+                          <else>
+                            <text foreground="success">Installed</text>
+                            <button variant="ghost" size="sm" icon="trash" label="Uninstall model" on-press="ask_delete_model:{d.id}" />
+                          </else>
                         </if>
                         <if test="{d.available}">
                           <text foreground="text_muted">Not installed</text>

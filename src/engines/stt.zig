@@ -8,6 +8,7 @@ const contracts = @import("../contracts.zig");
 
 pub const openai_compat = @import("stt_openai_compat.zig");
 pub const whispercpp = @import("stt_whispercpp.zig");
+pub const parakeet = @import("stt_parakeet.zig");
 pub const models = @import("models.zig");
 
 /// Returns the live engine for `id`, or null if unsupported/not yet built.
@@ -16,6 +17,7 @@ pub fn engineFor(gpa: std.mem.Allocator, id: contracts.EngineId) ?contracts.SttE
     return switch (id) {
         .groq, .openai, .mistral, .custom_compat => openai_compat.engine(gpa, id),
         .whispercpp => whispercpp.engine(gpa),
+        .parakeet => parakeet.engine(gpa),
         .cerebras, .gemini, .vercel_gateway => null, // formatter-only providers
     };
 }
@@ -23,6 +25,7 @@ pub fn engineFor(gpa: std.mem.Allocator, id: contracts.EngineId) ?contracts.SttE
 test {
     _ = openai_compat;
     _ = whispercpp;
+    _ = parakeet;
     _ = models;
 }
 
@@ -41,6 +44,12 @@ test "registry dispatches to constructors" {
         try std.testing.expect(whisper != null);
     } else {
         try std.testing.expectEqual(@as(?contracts.SttEngine, null), whisper);
+    }
+    const parakeet_engine = engineFor(std.testing.allocator, .parakeet);
+    if (parakeet.enabled) {
+        try std.testing.expect(parakeet_engine != null);
+    } else {
+        try std.testing.expectEqual(@as(?contracts.SttEngine, null), parakeet_engine);
     }
     // Formatter-only providers never resolve as STT engines.
     try std.testing.expectEqual(@as(?contracts.SttEngine, null), engineFor(std.testing.allocator, .cerebras));

@@ -202,6 +202,21 @@ fn engineFromCtx(ctx: *anyopaque) *WhisperEngine {
     return @ptrCast(@alignCast(ctx));
 }
 
+/// Drop the warm context iff it currently holds `model_id` — the uninstall path.
+/// Without this, `ensureLoaded`'s warm short-circuit would keep transcribing from
+/// an in-memory copy of a model whose file the user just deleted (and none of its
+/// RAM would come back until the process exits).
+///
+/// Blocks on the engine mutex, which an in-flight `whisper_full` can hold for
+/// seconds — so callers MUST NOT be on the UI loop thread.
+pub fn evictIfLoaded(model_id: []const u8) void {
+    if (!g_engine_ready) return; // never dictated → nothing is resident
+    if (!g_engine.loaded_model.eql(model_id)) return;
+    var threaded = std.Io.Threaded.init(g_engine.gpa, .{});
+    defer threaded.deinit();
+    g_engine.unloadCtx(threaded.io());
+}
+
 // --------------------------------------------------------------- batch path
 
 const BatchJob = struct {
@@ -322,6 +337,27 @@ test "whisper links and reports a version" {
     try std.testing.expect(v != null);
     try std.testing.expect(std.mem.span(v).len > 0);
     _ = shriflow_local_stt_present();
+}
+
+test "evictIfLoaded only frees the model it was asked to free" {
+    // Guard logic only — no real ctx is loaded here (that needs a model file), so
+    // unloadCtx's free path is a no-op. What matters is that eviction is scoped to
+    // the requested id: uninstalling Light must never drop a warm Quality context.
+    evictIfLoaded("base.en-q5_1"); // engine never inited → no-op, must not crash
+
+    g_engine = .{ .gpa = std.testing.allocator, .models_dir = "" };
+    g_engine.loaded_model.set("large-v3-turbo-q5_0");
+    g_engine_ready = true;
+    defer {
+        g_engine_ready = false;
+        g_engine = undefined;
+    }
+
+    evictIfLoaded("base.en-q5_1"); // a DIFFERENT model — Quality stays warm
+    try std.testing.expect(g_engine.loaded_model.eql("large-v3-turbo-q5_0"));
+
+    evictIfLoaded("large-v3-turbo-q5_0"); // the loaded one — this one is dropped
+    try std.testing.expectEqual(@as(?*c.whisper_context, null), g_engine.ctx);
 }
 
 test "language selection: explicit, .en default, auto" {

@@ -128,6 +128,9 @@ pub const Msg = union(enum) {
     pick_cloud_model: []const u8,
     pick_local_model: []const u8,
     download_model: []const u8,
+    ask_delete_model: []const u8, // trash pressed → arm the row's confirm
+    cancel_delete, // Cancel pressed
+    delete_model: []const u8, // confirmed → uninstall for real
 
     // --- formatting ---
     toggle_formatter_engine,
@@ -186,9 +189,9 @@ pub const Msg = union(enum) {
     // and the wave-1 contract arms) — declared so `native check`'s
     // model-contract step stays quiet.
     pub const view_unbound = .{
-        "show_main",  "start_dictation", "copy_last",  "quit_app",
-        "platform",   "stt",             "fmt",        "download",
-        "poll_tick",  "fmt_fetch",       "fmt_line",   "clip",
+        "show_main", "start_dictation", "copy_last", "quit_app",
+        "platform",  "stt",             "fmt",       "download",
+        "poll_tick", "fmt_fetch",       "fmt_line",  "clip",
         "file_io",
     };
 };
@@ -218,8 +221,12 @@ pub const Model = struct {
 
     // local model manager — honest "not installed" for every model until boot()'s
     // real install scan sets state; downloads report real progress, never fake.
-    dl_state: [ui.local_models.len]ui.DlState = .{ .available, .available, .available },
-    dl_pct: [ui.local_models.len]f32 = .{ 0, 0, 0 },
+    dl_state: [ui.local_models.len]ui.DlState = @splat(.available),
+    dl_pct: [ui.local_models.len]f32 = @splat(0),
+    // Uninstall is two-step (a 574 MB re-download is too costly to risk a mis-tap):
+    // the index of the row whose "Delete?" confirm is armed. At most one at a time,
+    // and cleared whenever the user navigates away from the list.
+    confirm_delete: ?usize = null,
 
     // onboarding: unknown until boot()'s check_permissions reports real TCC state
     perms: [3]contracts.PermState = .{ .unknown, .unknown, .unknown },
@@ -235,11 +242,11 @@ pub const Model = struct {
     // the field/iterable itself is never a direct binding, so it is declared
     // here to keep `native check --strict` quiet.
     pub const view_unbound = .{
-        "route",       "settings_section", "open_picker", "capturing",
-        "settings",    "stats",            "history",     "history_len",
-        "key_states",  "key_edit",         "key_draft",   "dl_state",
-        "dl_pct",      "perms",            "playground",  "session_state",
-        "clock",       "boot_ticks",
+        "route",         "settings_section", "open_picker", "capturing",
+        "settings",      "stats",            "history",     "history_len",
+        "key_states",    "key_edit",         "key_draft",   "dl_state",
+        "dl_pct",        "confirm_delete",   "perms",       "playground",
+        "session_state", "clock",            "boot_ticks",
     };
 
     // -------- routing predicates --------
@@ -318,7 +325,7 @@ pub const Model = struct {
     }
     /// The unified Local model list: each row carries selection + install state.
     pub fn localDlRows(m: *const Model, arena: std.mem.Allocator) []const ui.LocalDlRow {
-        return ui.localDlRows(m.dl_state, m.dl_pct, m.settings.local_model.slice(), arena);
+        return ui.localDlRows(m.dl_state, m.dl_pct, m.settings.local_model.slice(), m.confirm_delete, arena);
     }
 
     // -------- "what's active" summary + local readiness --------
@@ -538,6 +545,59 @@ fn startModelDownload(model: *Model, id: []const u8) void {
         return;
     };
     th.detach();
+}
+
+/// Uninstall a local model, reverting its row to the honest not-installed state.
+/// Only flips the row once the file is actually gone — a failed delete leaves the
+/// row saying "Installed", because it still is.
+fn deleteLocalModel(model: *Model, id: []const u8) void {
+    const i = localIndex(id) orelse return;
+    if (model.dl_state[i] == .downloading) return; // in flight — not deletable
+    model.confirm_delete = null;
+    if (!uninstallModel(i)) return;
+    model.dl_state[i] = .available;
+    model.dl_pct[i] = 0;
+}
+
+/// The effectful half of an uninstall: delete the file (plus any stale `.part`)
+/// and evict the model from RAM if the whisper context happens to be warm on it.
+/// Returns false when the file couldn't be removed. A no-op under test — the
+/// update-loop tests exercise the state transition, never real I/O.
+///
+/// The eviction is the subtle part. `ensureLoaded` short-circuits on a matching
+/// model id BEFORE it checks the file exists, so a disk-only delete would leave
+/// dictation cheerfully transcribing from an in-memory copy of a model the UI now
+/// calls "Not installed" — and would hand back none of its ~900 MB.
+fn uninstallModel(i: usize) bool {
+    if (@import("builtin").is_test) return true;
+    resolveModelsDir();
+    if (g_models_dir.len == 0) return false; // no models dir → nothing to remove
+    // Registry literal (static lifetime): outlives the detached evict thread.
+    const id = ui.local_models[i].id;
+
+    var threaded = std.Io.Threaded.init(engine_gpa, .{});
+    defer threaded.deinit();
+    // A single unlink — cheap on the loop thread, like boot's install scan.
+    session.stt.models.deleteModel(threaded.io(), engine_gpa, g_models_dir, id) catch return false;
+
+    // Eviction blocks on the whisper mutex, which an in-flight transcription can
+    // hold for seconds — so it must not run on the loop thread. That in-flight
+    // transcription still completes correctly (whisper.cpp copies the weights in
+    // and holds no fd on the model file); the context is freed once it lets go.
+    // Spawn inside each arm: std.Thread.spawn needs the function comptime-known,
+    // so the engine can't be picked as a runtime function value.
+    switch (session.stt.models.localEngineForModel(id)) {
+        .whispercpp => {
+            const th = std.Thread.spawn(.{}, session.stt.whispercpp.evictIfLoaded, .{id}) catch return true;
+            th.detach();
+        },
+        .parakeet => {
+            const th = std.Thread.spawn(.{}, session.stt.parakeet.evictIfLoaded, .{id}) catch return true;
+            th.detach();
+        },
+        else => {},
+    }
+    return true;
 }
 
 /// Fold one download event into the local-model manager rows. A failed or
@@ -1132,7 +1192,7 @@ fn onSttErr(model: *Model, e: contracts.EngineError) void {
     // Offline fallback: a TRANSIENT cloud failure with local fallback enabled →
     // retry once locally (only if we weren't already local; auth/bad-request
     // errors surface instead of being masked).
-    if (e.engine != .whispercpp and session.shouldFallbackLocal(&g_session, e.kind)) {
+    if (!e.engine.isLocal() and session.shouldFallbackLocal(&g_session, e.kind)) {
         g_session.active.stt_mode = .local; // this session now transcribes locally
         kickoffTranscribe(model);
         return;
@@ -1223,11 +1283,15 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.route = .settings;
             model.open_picker = .none;
         },
-        .close_settings => model.route = .main,
+        .close_settings => {
+            model.route = .main;
+            model.confirm_delete = null;
+        },
         .open_onboarding => model.route = .onboarding,
         .select_section => |s| {
             model.settings_section = s;
             model.open_picker = .none;
+            model.confirm_delete = null;
         },
         // Jump straight to the API-keys editor, preselected for the CURRENT
         // formatter provider (the keys block renders in the Transcription tab
@@ -1243,6 +1307,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         // ---- transcription ----
         .set_mode_cloud => {
             model.settings.stt_mode = .cloud;
+            model.confirm_delete = null; // the list is gone — don't leave a row armed
             persistSettings(model, fx);
         },
         .set_mode_local => {
@@ -1265,12 +1330,19 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         },
         .pick_local_model => |id| {
             model.settings.local_model = contracts.Buf(64).init(id);
+            model.confirm_delete = null; // picking a row disarms any pending confirm
             persistSettings(model, fx);
         },
         // Kick off a REAL download on a worker thread; its progress/terminal
         // events stream back through g_bus (seq 0) → handleEngine. Real bytes,
         // real percent, real "Installed" — never a faked animation.
         .download_model => |id| startModelDownload(model, id),
+        // Uninstall is two-step: arm the row, then confirm. Deleting the SELECTED
+        // model is allowed — the selection stays put and the existing
+        // selectedLocalMissing banner takes over, exactly as on a fresh install.
+        .ask_delete_model => |id| model.confirm_delete = localIndex(id),
+        .cancel_delete => model.confirm_delete = null,
+        .delete_model => |id| deleteLocalModel(model, id),
 
         // ---- formatting ----
         .toggle_formatter_engine => model.open_picker = if (model.open_picker == .formatter_engine) .none else .formatter_engine,

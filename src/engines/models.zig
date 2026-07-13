@@ -34,7 +34,16 @@ pub const ModelInfo = struct {
     /// Rough resident memory while loaded (weights + Metal/compute buffers),
     /// shown in Settings and used as the per-tier "memory cap" guidance.
     mem_mb: u32,
+    /// The downloaded artifact name. Whisper models are one .bin file;
+    /// Parakeet is a verified archive which expands to a model directory.
+    artifact_name: []const u8,
+    install_kind: InstallKind = .file,
 };
+
+pub const InstallKind = enum { file, parakeet_archive };
+
+pub const parakeet_id = "parakeet-tdt-0.6b-v2-int8";
+pub const parakeet_dir_name = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8";
 
 /// Registry per PLAN.md §1. Sizes + digests are the real HF LFS values.
 pub const registry = [_]ModelInfo{
@@ -45,6 +54,7 @@ pub const registry = [_]ModelInfo{
         .sha256 = "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
         .url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
         .mem_mb = 900,
+        .artifact_name = "ggml-large-v3-turbo-q5_0.bin",
     },
     .{
         .id = "small-q5_1",
@@ -53,6 +63,7 @@ pub const registry = [_]ModelInfo{
         .sha256 = "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
         .url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
         .mem_mb = 340,
+        .artifact_name = "ggml-small-q5_1.bin",
     },
     .{
         .id = "base.en-q5_1",
@@ -61,6 +72,17 @@ pub const registry = [_]ModelInfo{
         .sha256 = "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f",
         .url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin",
         .mem_mb = 140,
+        .artifact_name = "ggml-base.en-q5_1.bin",
+    },
+    .{
+        .id = parakeet_id,
+        .label = "Parakeet · Fast",
+        .bytes = 482_468_385,
+        .sha256 = "157c157bc51155e03e37d2466522a3a737dd9c72bb25f36eb18912964161e1ad",
+        .url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8.tar.bz2",
+        .mem_mb = 800,
+        .artifact_name = "parakeet-tdt-0.6b-v2-int8.tar.bz2",
+        .install_kind = .parakeet_archive,
     },
 };
 
@@ -88,6 +110,7 @@ pub fn modelsDir(a: std.mem.Allocator, app_support_dir: []const u8) ![]u8 {
 
 /// The on-disk basename for a model id: ggml-<id>.bin (matches the HF file).
 pub fn fileName(a: std.mem.Allocator, id: []const u8) ![]u8 {
+    if (byId(id)) |info| return a.dupe(u8, info.artifact_name);
     return std.fmt.allocPrint(a, "ggml-{s}.bin", .{id});
 }
 
@@ -102,6 +125,20 @@ pub fn partPath(a: std.mem.Allocator, models_dir: []const u8, id: []const u8) ![
     const name = try fileName(a, id);
     defer a.free(name);
     return std.fmt.allocPrint(a, "{s}/{s}.part", .{ models_dir, name });
+}
+
+/// Directory holding Parakeet's encoder, decoder, joiner and tokens files.
+/// Caller owns the returned path.
+pub fn parakeetDirPath(a: std.mem.Allocator, models_dir: []const u8) ![]u8 {
+    return std.fs.path.join(a, &.{ models_dir, parakeet_dir_name });
+}
+
+pub fn localEngineForModel(id: []const u8) contracts.EngineId {
+    const info = byId(id) orelse return .whispercpp;
+    return switch (info.install_kind) {
+        .file => .whispercpp,
+        .parakeet_archive => .parakeet,
+    };
 }
 
 // ------------------------------------------------------- pure download math
@@ -147,6 +184,7 @@ pub fn digestMatches(a_hex: []const u8, b_hex: []const u8) bool {
 /// True when the final file exists AND its size equals the registry size.
 /// (A cheap integrity gate; full SHA verification happens post-download.)
 pub fn isInstalled(io: Io, a: std.mem.Allocator, models_dir: []const u8, info: *const ModelInfo) bool {
+    if (info.install_kind == .parakeet_archive) return parakeetInstalled(io, a, models_dir);
     const path = modelPath(a, models_dir, info.id) catch return false;
     defer a.free(path);
     const dir = Io.Dir.cwd();
@@ -154,8 +192,30 @@ pub fn isInstalled(io: Io, a: std.mem.Allocator, models_dir: []const u8, info: *
     return st.size == info.bytes;
 }
 
+fn parakeetInstalled(io: Io, a: std.mem.Allocator, models_dir: []const u8) bool {
+    const root = parakeetDirPath(a, models_dir) catch return false;
+    defer a.free(root);
+    const dir = Io.Dir.cwd();
+    const required = [_][]const u8{ "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt" };
+    for (required) |name| {
+        const path = std.fs.path.join(a, &.{ root, name }) catch return false;
+        defer a.free(path);
+        const stat = dir.statFile(io, path, .{}) catch return false;
+        if (stat.size == 0) return false;
+    }
+    return true;
+}
+
 pub fn deleteModel(io: Io, a: std.mem.Allocator, models_dir: []const u8, id: []const u8) !void {
     const dir = Io.Dir.cwd();
+    const info = byId(id);
+    if (info != null and info.?.install_kind == .parakeet_archive) {
+        const root = try parakeetDirPath(a, models_dir);
+        defer a.free(root);
+        // deleteTree already reports a missing directory as success — a
+        // never-installed Parakeet is not an error to uninstall.
+        try dir.deleteTree(io, root);
+    }
     const path = try modelPath(a, models_dir, id);
     defer a.free(path);
     dir.deleteFile(io, path) catch |e| switch (e) {
@@ -166,6 +226,22 @@ pub fn deleteModel(io: Io, a: std.mem.Allocator, models_dir: []const u8, id: []c
     const part = try partPath(a, models_dir, id);
     defer a.free(part);
     dir.deleteFile(io, part) catch {};
+}
+
+fn extractParakeetArchive(io: Io, a: std.mem.Allocator, archive: []const u8, models_dir: []const u8) !void {
+    const result = try std.process.run(a, io, .{
+        .argv = &.{ "/usr/bin/tar", "-xjf", archive, "-C", models_dir },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    switch (result.term) {
+        .exited => |code| if (code == 0) {},
+        else => return error.ExtractFailed,
+    }
+    const info = byId(parakeet_id).?;
+    if (!isInstalled(io, a, models_dir, info)) return error.ExtractFailed;
 }
 
 /// Stream-hash a file and compare to `expected_hex`. Reads in fixed chunks so
@@ -221,7 +297,7 @@ fn dlErr(id: []const u8, kind: contracts.EngineErrorKind, detail: []const u8) co
     return .{
         .model = contracts.Buf(64).init(id),
         .done = true,
-        .err = .{ .kind = kind, .engine = .whispercpp, .detail = contracts.Buf(160).init(detail) },
+        .err = .{ .kind = kind, .engine = localEngineForModel(id), .detail = contracts.Buf(160).init(detail) },
     };
 }
 
@@ -366,6 +442,13 @@ fn downloadInner(
     }
 
     try dir.rename(part, dir, final_path, io);
+    if (info.install_kind == .parakeet_archive) {
+        extractParakeetArchive(io, a, final_path, models_dir) catch |e| {
+            sink.post(dlErr(id, .internal, @errorName(e)));
+            return;
+        };
+        dir.deleteFile(io, final_path) catch {};
+    }
     sink.post(.{ .model = contracts.Buf(64).init(id), .pct = 100, .done = true });
 }
 
@@ -444,7 +527,7 @@ test "isInstalled + deleteModel round-trip on a temp dir" {
     try dir.createDirPath(io, base);
     defer dir.deleteTree(io, base) catch {};
 
-    const info = ModelInfo{ .id = "tiny-test", .label = "T", .bytes = 5, .sha256 = "", .url = "", .mem_mb = 1 };
+    const info = ModelInfo{ .id = "tiny-test", .label = "T", .bytes = 5, .sha256 = "", .url = "", .mem_mb = 1, .artifact_name = "tiny-test.bin" };
     try std.testing.expect(!isInstalled(io, a, base, &info));
 
     // write a right-sized fake file at the expected path.

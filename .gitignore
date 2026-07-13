@@ -1,6 +1,7 @@
 .zig-cache/
 zig-out/
 .native/
+vendor/sherpa-onnx/
 .DS_Store
 *.dmg
 # real API keys for latency fixtures

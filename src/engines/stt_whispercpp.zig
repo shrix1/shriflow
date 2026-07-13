@@ -28,6 +28,7 @@ else
         pub fn engine(_: std.mem.Allocator) ?contracts.SttEngine {
             return null;
         }
+        pub fn evictIfLoaded(_: []const u8) void {}
     };
 
 /// Registry entry point (stt.zig routes `.whispercpp` here). Returns null on a
@@ -35,6 +36,14 @@ else
 /// whose transcription runs off-thread and posts results via the sink.
 pub fn engine(gpa: std.mem.Allocator) ?contracts.SttEngine {
     return impl.engine(gpa);
+}
+
+/// Free the warm whisper context if it holds `model_id` — called when the user
+/// uninstalls that model, so the RAM goes back too and a deleted model can't keep
+/// transcribing. A no-op on a cloud-only build (nothing is ever resident).
+/// Blocks on the engine mutex; never call from the UI loop thread.
+pub fn evictIfLoaded(model_id: []const u8) void {
+    impl.evictIfLoaded(model_id);
 }
 
 test {

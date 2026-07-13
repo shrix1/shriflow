@@ -53,6 +53,7 @@ pub fn engineName(id: EngineId) []const u8 {
         .mistral => "Mistral",
         .custom_compat => "Custom (OpenAI-compatible)",
         .whispercpp => "Whisper (local)",
+        .parakeet => "Parakeet (local)",
         .cerebras => "Cerebras",
         .gemini => "Gemini",
         .vercel_gateway => "Vercel AI Gateway",
@@ -63,6 +64,7 @@ pub fn engineName(id: EngineId) []const u8 {
 pub fn engineShort(id: EngineId) []const u8 {
     return switch (id) {
         .whispercpp => "Whisper",
+        .parakeet => "Parakeet",
         .custom_compat => "Custom",
         .vercel_gateway => "Gateway",
         else => engineName(id),
@@ -146,12 +148,13 @@ pub fn modelName(catalog: []const ModelInfo, id: []const u8) []const u8 {
 
 // --------------------------------------------------------- local models
 
-pub const LocalModelInfo = struct { id: []const u8, name: []const u8, size: []const u8, tier: []const u8 };
+pub const LocalModelInfo = struct { id: []const u8, name: []const u8, size: []const u8, tier: []const u8, family: []const u8 };
 
 pub const local_models = [_]LocalModelInfo{
-    .{ .id = "large-v3-turbo-q5_0", .name = "Quality", .size = "574 MB", .tier = "large-v3-turbo" },
-    .{ .id = "small-q5_1", .name = "Balanced", .size = "190 MB", .tier = "small" },
-    .{ .id = "base.en-q5_1", .name = "Light", .size = "60 MB", .tier = "base.en" },
+    .{ .id = "large-v3-turbo-q5_0", .name = "Whisper · Quality", .size = "574 MB", .tier = "large-v3-turbo", .family = "Whisper" },
+    .{ .id = "small-q5_1", .name = "Whisper · Balanced", .size = "190 MB", .tier = "small", .family = "Whisper" },
+    .{ .id = "base.en-q5_1", .name = "Whisper · Light", .size = "60 MB", .tier = "base.en", .family = "Whisper" },
+    .{ .id = "parakeet-tdt-0.6b-v2-int8", .name = "Parakeet · Fast", .size = "460 MB", .tier = "TDT 0.6B v2", .family = "Parakeet" },
 };
 
 /// Friendly name ("Quality"/"Balanced"/"Light") for a local model registry id.
@@ -566,12 +569,16 @@ pub const LocalDlRow = struct {
     selected: bool,
     /// Selection glyph for the row (filled check when selected, else a ring).
     icon: []const u8,
+    /// This row's uninstall confirm is armed — show "Delete {size}?" instead of
+    /// the plain "Installed" tail.
+    confirming: bool,
 };
 
 /// One unified list for the Local view: each model's selection state AND its
 /// install state, so "which model" and "is it downloaded" read as one thing.
-/// `current` is the selected local-model id (settings.local_model).
-pub fn localDlRows(states: [local_models.len]DlState, pcts: [local_models.len]f32, current: []const u8, arena: std.mem.Allocator) []const LocalDlRow {
+/// `current` is the selected local-model id (settings.local_model); `confirm` is
+/// the index of the row awaiting delete confirmation, if any.
+pub fn localDlRows(states: [local_models.len]DlState, pcts: [local_models.len]f32, current: []const u8, confirm: ?usize, arena: std.mem.Allocator) []const LocalDlRow {
     const out = arena.alloc(LocalDlRow, local_models.len) catch return &.{};
     for (local_models, 0..) |m, i| {
         const pct = pcts[i];
@@ -587,6 +594,7 @@ pub fn localDlRows(states: [local_models.len]DlState, pcts: [local_models.len]f3
             .pct_label = std.fmt.allocPrint(arena, "{d}%", .{@as(u32, @intFromFloat(@round(pct * 100.0)))}) catch "",
             .selected = is_sel,
             .icon = if (is_sel) "check-circle" else "circle-dot",
+            .confirming = confirm == i,
         };
     }
     return out;
@@ -845,6 +853,46 @@ test "provider rows mask saved keys and mark the edited one" {
     // openai is index 1 in key_providers and is the one being edited.
     try std.testing.expect(rows[1].editing);
     try std.testing.expectEqualStrings("Not set", rows[1].masked);
+}
+
+test "local rows carry selection and install state together" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var states: [local_models.len]DlState = @splat(.available);
+    var pcts: [local_models.len]f32 = @splat(0);
+    states[0] = .installed;
+    pcts[0] = 1;
+    states[1] = .downloading;
+    pcts[1] = 0.42;
+
+    const rows = localDlRows(states, pcts, local_models[1].id, null, arena_state.allocator());
+    try std.testing.expectEqual(local_models.len, rows.len);
+
+    try std.testing.expect(rows[0].installed);
+    try std.testing.expect(!rows[0].selected);
+    try std.testing.expect(rows[1].downloading);
+    try std.testing.expect(rows[1].selected); // the current pick
+    try std.testing.expectEqualStrings("42%", rows[1].pct_label);
+    try std.testing.expect(rows[2].available);
+
+    // No confirm armed → no row offers to delete itself.
+    for (rows) |r| try std.testing.expect(!r.confirming);
+}
+
+test "delete confirm arms exactly one row" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const states: [local_models.len]DlState = @splat(.installed);
+    const pcts: [local_models.len]f32 = @splat(1);
+    const armed = local_models.len - 1; // the last row asked to be uninstalled
+
+    const rows = localDlRows(states, pcts, local_models[1].id, armed, arena_state.allocator());
+    for (rows, 0..) |r, i| {
+        try std.testing.expectEqual(i == armed, r.confirming);
+    }
+    // Arming a delete never disturbs selection or install state.
+    try std.testing.expect(rows[1].selected);
+    try std.testing.expect(rows[armed].installed);
 }
 
 test "binding labels stay ASCII (no tofu glyphs)" {
