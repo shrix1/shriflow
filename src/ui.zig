@@ -206,7 +206,12 @@ pub fn buildHistoryRows(entries: []const HistEntry, arena: std.mem.Allocator) []
             key += 1;
             last_group = e.group;
         }
-        const meta = std.fmt.allocPrint(arena, "{s} · {d} words · {s}", .{ e.app, e.words, engineShort(e.engine) }) catch "";
+        // The frontmost app is not always known (nothing focused, or an app that
+        // exposes no name): leading with a bare "·" reads as a missing field.
+        const meta = if (e.app.len == 0)
+            std.fmt.allocPrint(arena, "{d} words · {s}", .{ e.words, engineShort(e.engine) }) catch ""
+        else
+            std.fmt.allocPrint(arena, "{s} · {d} words · {s}", .{ e.app, e.words, engineShort(e.engine) }) catch "";
         rows.append(arena, .{
             .key = key,
             .is_header = false,
@@ -848,6 +853,17 @@ test "ownedToView bridges an owned entry into a renderable row" {
     const rows = buildHistoryRows(&.{view}, a);
     try std.testing.expectEqual(@as(usize, 2), rows.len); // header + entry
     try std.testing.expect(rows[0].is_header);
+    try std.testing.expectEqualStrings("com.apple.TextEdit · 4 words · Groq", rows[1].meta);
+}
+
+test "history meta drops the app segment when the app is unknown" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const view = HistEntry{ .id = 1, .group = "Today", .time = "9:41 AM", .text = "hello", .app = "", .words = 4, .engine = .groq };
+    const rows = buildHistoryRows(&.{view}, a);
+    try std.testing.expectEqualStrings("4 words · Groq", rows[1].meta); // not "· 4 words · Groq"
 }
 
 test "engine errors read as human sentences, never raw payloads" {
