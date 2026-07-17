@@ -375,6 +375,7 @@ pub const PlatformCmd = union(enum) {
     set_hud_placement: HudPlacement, // Settings → Behavior; resolved per show
     play_sound: SoundId, // subtle dictation start/stop feedback
     capture_next_binding, // settings recorder: next chord → .binding_captured
+    capture_cancel, // recorder dismissed — disarm, or the tap eats the next key
     hud: HudState,
     check_permissions, // replies with three .permission events
     request_permission: PermKind,

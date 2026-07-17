@@ -217,6 +217,7 @@ pub const Platform = struct {
             .set_hud_placement => |p| self.hud.setPlacement(p),
             .play_sound => |id| sound.play(id),
             .capture_next_binding => self.tap.captureNext(),
+            .capture_cancel => self.tap.captureCancel(),
             .hud => |state| {
                 self.hud.apply(state);
                 self.tap.setEscArmed(hudVisible(state));

@@ -30,6 +30,7 @@ pub const steps = [_]Step{
     .{ .name = "set_hud_placement auto", .cmd = .{ .set_hud_placement = .auto } },
     .{ .name = "play_sound pop", .cmd = .{ .play_sound = .pop } },
     .{ .name = "capture_next_binding", .cmd = .capture_next_binding },
+    .{ .name = "capture_cancel", .cmd = .capture_cancel },
     .{ .name = "probe_focus", .cmd = .probe_focus },
     .{ .name = "hud recording", .cmd = .{ .hud = .recording } },
     .{ .name = "start_mic", .cmd = .start_mic },

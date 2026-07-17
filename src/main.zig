@@ -243,6 +243,9 @@ pub const Model = struct {
 
     // onboarding: unknown until boot()'s check_permissions reports real TCC state
     perms: [3]contracts.PermState = .{ .unknown, .unknown, .unknown },
+    // flips on the FIRST .permission event, so permsBroken never fires on the
+    // boot-instant .unknown placeholders
+    perms_checked: bool = false,
     playground: canvas.TextBuffer(256) = .{},
 
     // preserved P0 wiring
@@ -255,16 +258,17 @@ pub const Model = struct {
     // the field/iterable itself is never a direct binding, so it is declared
     // here to keep `native check --strict` quiet.
     pub const view_unbound = .{
-        "route",                  "settings_section", "open_picker",    "capturing",
-        "settings",               "stats",            "history",        "history_len",
-        "key_states",             "key_edit",         "key_editing",    "key_draft",
-        "dl_state",               "dl_pct",           "confirm_delete", "perms",
-        "playground",             "session_state",    "clock",          "boot_ticks",
+        "route",         "settings_section",       "open_picker",    "capturing",
+        "settings",      "stats",                  "history",        "history_len",
+        "key_states",    "key_edit",               "key_editing",    "key_draft",
+        "dl_state",      "dl_pct",                 "confirm_delete", "perms",
+        "perms_checked", "playground",             "session_state",  "clock",
+        "boot_ticks",
         // Read by update()/applyDownload, never rendered directly (the view uses
         // the per-row `active` flag and the selectedLocalMissing banner instead).
-        "selectedLocalInstalled",
+           "selectedLocalInstalled",
         // The device list is reached through micOptions()/micName(), never iterated raw.
-        "mics",             "mic_count",
+        "mics",           "mic_count",
     };
 
     // -------- routing predicates --------
@@ -485,6 +489,21 @@ pub const Model = struct {
     // -------- behavior: dictation sound feedback --------
     pub fn soundThemeOptions(m: *const Model, arena: std.mem.Allocator) []const ui.SoundThemeOption {
         return ui.soundThemeOptions(m.settings.dictation_sound, arena);
+    }
+
+    // -------- permissions: regression guidance --------
+    /// Setup finished once, but a permission is no longer granted. The classic
+    /// cause: any rebuild/update changes an ad-hoc code signature, and macOS
+    /// silently drops the Mic/Accessibility/Input-Monitoring grants — the
+    /// event tap dies and every keyboard feature (dictation key, the keybind
+    /// recorder, Esc, paste-last) stops, with zero feedback. This drives the
+    /// warning banners on the main window and in Settings → Keybinds.
+    pub fn permsBroken(m: *const Model) bool {
+        if (!m.settings.onboarding_done or !m.perms_checked) return false;
+        for (m.perms) |p| {
+            if (p != .granted) return true;
+        }
+        return false;
     }
 
     // -------- formatting: key guidance --------
@@ -1072,7 +1091,10 @@ fn handlePlatform(model: *Model, fx: *Effects, ev: contracts.PlatformEvent) void
         },
         .audio_level => |lvl| g_platform.hudLevel(lvl),
         .inject_done => |o| onInjectDone(model, fx, o),
-        .permission => |pc| model.perms[permIndex(pc.kind)] = pc.state,
+        .permission => |pc| {
+            model.perms[permIndex(pc.kind)] = pc.state;
+            model.perms_checked = true;
+        },
         .binding_captured => |b| {
             switch (model.capturing) {
                 .dictation => {
@@ -1356,12 +1378,14 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
         .close_settings => {
             model.route = .main;
             model.confirm_delete = null;
+            cancelCapture(model);
         },
         .open_onboarding => model.route = .onboarding,
         .select_section => |s| {
             model.settings_section = s;
             model.open_picker = .none;
             model.confirm_delete = null;
+            cancelCapture(model);
         },
         // Jump straight to the API-keys editor, preselected for the CURRENT
         // formatter provider (the keys block renders in the Transcription tab
@@ -1553,7 +1577,7 @@ pub fn update(model: *Model, msg: Msg, fx: *Effects) void {
             model.capturing = .paste_last;
             g_platform.cmd(.capture_next_binding);
         },
-        .cancel_capture => model.capturing = .none,
+        .cancel_capture => cancelCapture(model),
 
         // ---- history row actions ----
         .copy_entry => |id| copyEntryFull(model, fx, id),
@@ -1637,6 +1661,14 @@ pub const AppUi = canvas.Ui(Msg);
 pub const app_markup = @embedFile("app.native");
 
 // -------------------------------------------------------------------- app
+
+/// Dismiss the keybind recorder AND disarm the tap. Resetting only the model
+/// left the tap's capture flag armed, so the next key pressed anywhere in
+/// macOS was consumed and silently bound as the shortcut.
+fn cancelCapture(model: *Model) void {
+    if (model.capturing != .none) g_platform.cmd(.capture_cancel);
+    model.capturing = .none;
+}
 
 pub fn initialModel() Model {
     var m = Model{};

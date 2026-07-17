@@ -161,11 +161,13 @@ test "finishing a download heals a selection pointed at an absent model" {
     try testing.expect(model.selectedLocalMissing());
 
     var fx: native_sdk.UiApp(Model, Msg).Effects = undefined;
-    main.update(&model, .{ .download = .{
-        .model = contracts.Buf(64).init("base.en-q5_1"), // Light finishes
-        .pct = 100,
-        .done = true,
-    } }, &fx);
+    main.update(&model, .{
+        .download = .{
+            .model = contracts.Buf(64).init("base.en-q5_1"), // Light finishes
+            .pct = 100,
+            .done = true,
+        },
+    }, &fx);
 
     // The model you just downloaded is the one you meant to use.
     try testing.expectEqualStrings("base.en-q5_1", model.settings.local_model.slice());
@@ -180,11 +182,13 @@ test "a valid selection is never overridden by another download" {
     try testing.expect(model.selectedLocalInstalled());
 
     var fx: native_sdk.UiApp(Model, Msg).Effects = undefined;
-    main.update(&model, .{ .download = .{
-        .model = contracts.Buf(64).init("large-v3-turbo-q5_0"), // Quality finishes
-        .pct = 100,
-        .done = true,
-    } }, &fx);
+    main.update(&model, .{
+        .download = .{
+            .model = contracts.Buf(64).init("large-v3-turbo-q5_0"), // Quality finishes
+            .pct = 100,
+            .done = true,
+        },
+    }, &fx);
 
     // Still Light — downloading a second model must not hijack a working choice.
     try testing.expectEqualStrings("base.en-q5_1", model.settings.local_model.slice());
@@ -645,4 +649,83 @@ test "each surface lays out through the canvas engine" {
         const layout = try canvas.layoutWidgetTree(tree.root, native_sdk.geometry.RectF.init(0, 0, 960, 640), &nodes);
         try testing.expect(layout.nodes.len > 0);
     }
+}
+
+// ------------------------------------------- permission regression banner
+
+test "revoked permissions surface a banner on main instead of dying silently" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.settings.onboarding_done = true;
+    model.route = .main;
+
+    // Boot instant: states are the .unknown placeholders and check_permissions
+    // has not answered yet — no banner may flash.
+    {
+        const tree = try buildTree(arena, &model);
+        try testing.expect(!anyText(tree.root, "Dictation is off — macOS revoked its permissions (app updates and rebuilds do this). Grant them again to dictate."));
+    }
+
+    // The re-check reports Input Monitoring gone (the classic post-rebuild TCC
+    // reset): the main window must say so.
+    dispatch(&model, .{ .platform = .{ .permission = .{ .kind = .microphone, .state = .granted } } });
+    dispatch(&model, .{ .platform = .{ .permission = .{ .kind = .accessibility, .state = .granted } } });
+    dispatch(&model, .{ .platform = .{ .permission = .{ .kind = .input_monitoring, .state = .denied } } });
+    {
+        const tree = try buildTree(arena, &model);
+        try testing.expect(anyText(tree.root, "Dictation is off — macOS revoked its permissions (app updates and rebuilds do this). Grant them again to dictate."));
+        const fix = try expectByText(tree.root, .button, "Fix permissions");
+        dispatch(&model, tree.msgForPointer(fix.id, .up).?);
+        try testing.expectEqual(ui.Route.onboarding, model.route);
+    }
+
+    // All three granted again → the banner goes away.
+    model.route = .main;
+    dispatch(&model, .{ .platform = .{ .permission = .{ .kind = .input_monitoring, .state = .granted } } });
+    {
+        const tree = try buildTree(arena, &model);
+        try testing.expect(!anyText(tree.root, "Dictation is off — macOS revoked its permissions (app updates and rebuilds do this). Grant them again to dictate."));
+    }
+}
+
+test "the keybinds recorder warns when the tap cannot hear keys" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var model = main.initialModel();
+    model.settings.onboarding_done = true;
+    model.route = .settings;
+    model.settings_section = .keybinds;
+    dispatch(&model, .{ .platform = .{ .permission = .{ .kind = .accessibility, .state = .denied } } });
+
+    const tree = try buildTree(arena, &model);
+    try testing.expect(anyText(tree.root, "The recorder can't hear keys — Accessibility and Input Monitoring are off. Grant them, then record your shortcut."));
+}
+
+test "dismissing the keybind recorder disarms capture everywhere" {
+    var model = main.initialModel();
+    model.route = .settings;
+    model.settings_section = .keybinds;
+
+    // Cancel button.
+    dispatch(&model, .capture_dictation);
+    try testing.expectEqual(ui.Capturing.dictation, model.capturing);
+    dispatch(&model, .cancel_capture);
+    try testing.expectEqual(ui.Capturing.none, model.capturing);
+
+    // Switching sections mid-capture.
+    dispatch(&model, .capture_paste_last);
+    try testing.expectEqual(ui.Capturing.paste_last, model.capturing);
+    dispatch(&model, .{ .select_section = .behavior });
+    try testing.expectEqual(ui.Capturing.none, model.capturing);
+
+    // Leaving settings mid-capture.
+    model.settings_section = .keybinds;
+    dispatch(&model, .capture_dictation);
+    dispatch(&model, .close_settings);
+    try testing.expectEqual(ui.Capturing.none, model.capturing);
 }

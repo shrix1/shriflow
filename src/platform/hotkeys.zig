@@ -129,6 +129,12 @@ pub const Tap = struct {
     pub fn captureNext(self: *Tap) void {
         self.capture.store(true, .release);
     }
+    /// The recorder was dismissed (Cancel / navigated away). Without this the
+    /// tap stays armed and CONSUMES the next key pressed anywhere in macOS,
+    /// silently rebinding it.
+    pub fn captureCancel(self: *Tap) void {
+        self.capture.store(false, .release);
+    }
     pub fn setEscArmed(self: *Tap, v: bool) void {
         self.esc_armed.store(v, .release);
     }
@@ -295,6 +301,14 @@ test "bindingFromEvent: Fn alone vs chord" {
     // Fn WITH another modifier is a chord, not the bare Fn binding.
     const b3 = bindingFromEvent(9, mac.kCGEventFlagMaskSecondaryFn | mac.kCGEventFlagMaskCommand, false);
     try std.testing.expectEqual(contracts.BindingKind.chord, b3.kind);
+}
+
+test "captureCancel disarms an armed recorder" {
+    var tap = Tap{};
+    tap.captureNext();
+    try std.testing.expect(tap.capture.load(.acquire));
+    tap.captureCancel();
+    try std.testing.expect(!tap.capture.load(.acquire));
 }
 
 test "modsFromFlags maps every modifier bit" {
